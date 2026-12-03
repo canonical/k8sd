@@ -442,5 +442,9 @@ func TestKubelet(t *testing.T) {
 		val, err := snaputil.GetServiceArgument(s, "kubelet", "--volume-plugin-dir")
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(val).To(Equal(filepath.Join(s.Mock.KubeletRootDir, "volumeplugins")))
+
+		seccompVal, err := snaputil.GetServiceArgument(s, "kubelet", "--seccomp-default")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(seccompVal).To(Equal("true"))
 	})
 }

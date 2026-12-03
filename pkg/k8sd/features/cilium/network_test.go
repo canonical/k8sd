@@ -572,6 +572,11 @@ func validateNetworkValues(g Gomega, values map[string]any, network types.Networ
 	if snap.Strict() {
 		g.Expect(values["bpf"].(map[string]any)["root"]).To(Equal(bpfMount))
 		g.Expect(values["cgroup"].(map[string]any)["hostRoot"]).To(Equal(cgrMount))
+		caps := values["securityContext"].(map[string]any)["capabilities"].(map[string]any)
+		g.Expect(caps["ciliumAgent"]).ToNot(ContainElement("SYS_MODULE"))
+		g.Expect(caps["cleanCiliumState"]).ToNot(ContainElement("SYS_MODULE"))
+	} else {
+		g.Expect(values).ToNot(HaveKey("securityContext"))
 	}
 
 	g.Expect(values["k8sServiceHost"]).To(Equal("127.0.0.1"))

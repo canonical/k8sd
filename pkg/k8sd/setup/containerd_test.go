@@ -62,6 +62,7 @@ func TestContainerd(t *testing.T) {
 			ContainSubstring(fmt.Sprintf(`bin_dir = '%s'`, filepath.Join(dir, "opt-cni-bin"))),
 			ContainSubstring(fmt.Sprintf(`config_path = '%s'`, filepath.Join(dir, "containerd-hosts"))),
 		))
+		g.Expect(string(b)).ToNot(ContainSubstring("unset_seccomp_profile"))
 
 		info, err := os.Stat(filepath.Join(dir, "containerd", "config.toml"))
 		g.Expect(err).To(Not(HaveOccurred()))
@@ -143,5 +144,36 @@ func TestContainerd(t *testing.T) {
 			g.Expect(err).To(Not(HaveOccurred()))
 			g.Expect(string(b)).To(Equal(content))
 		}
+	})
+
+	t.Run("StrictSeccompDefault", func(t *testing.T) {
+		g := NewWithT(t)
+		strictDir := t.TempDir()
+		g.Expect(utils.WriteFile(filepath.Join(strictDir, "mockcni"), []byte("echo hi"), 0o600)).To(Succeed())
+		strictSnap := &mock.Snap{
+			Mock: mock.Mock{
+				Strict:                      true,
+				ContainerdConfigDir:         filepath.Join(strictDir, "containerd"),
+				ContainerdRootDir:           filepath.Join(strictDir, "containerd-root"),
+				ContainerdSocketDir:         filepath.Join(strictDir, "containerd-run"),
+				ContainerdSocketPath:        filepath.Join(strictDir, "containerd-run", "containerd.sock"),
+				ContainerdRegistryConfigDir: filepath.Join(strictDir, "containerd-hosts"),
+				ContainerdStateDir:          filepath.Join(strictDir, "containerd-state"),
+				ContainerdExtraConfigDir:    filepath.Join(strictDir, "containerd-confd"),
+				LockFilesDir:                filepath.Join(strictDir, "lockfiles"),
+				ServiceArgumentsDir:         filepath.Join(strictDir, "args"),
+				CNIBinDir:                   filepath.Join(strictDir, "opt-cni-bin"),
+				CNIConfDir:                  filepath.Join(strictDir, "cni-netd"),
+				CNIPluginsBinary:            filepath.Join(strictDir, "mockcni"),
+				UID:                         os.Getuid(),
+				GID:                         os.Getgid(),
+			},
+		}
+		g.Expect(setup.EnsureAllDirectories(strictSnap)).To(Succeed())
+		g.Expect(setup.Containerd(strictSnap, nil, nil)).To(Succeed())
+
+		b, err := os.ReadFile(filepath.Join(strictDir, "containerd", "config.toml"))
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(string(b)).To(ContainSubstring("unset_seccomp_profile = 'runtime/default'"))
 	})
 }
