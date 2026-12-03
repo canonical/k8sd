@@ -69,6 +69,7 @@ func kubelet(snap snap.Snap, hostname string, nodeIPs []net.IP, clusterDNS strin
 
 	if snap.Strict() {
 		args["--volume-plugin-dir"] = filepath.Join(snap.KubeletRootDir(), "volumeplugins")
+		args["--seccomp-default"] = "true"
 	}
 
 	if hostname != snap.Hostname() {
