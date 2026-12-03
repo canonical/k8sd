@@ -137,25 +137,22 @@ func confinedServicePID(serviceName string) (int, error) {
 			continue
 		}
 		pidDir := filepath.Join(procDir, entry.Name())
-		if ProcessAppArmorLabel(pidDir) != label {
-			continue
-		}
-		// Child processes inherit the service profile, so also match the service binary.
+		// Match the binary before the label: reading the label of an unrelated root process
+		// (e.g. snap-confine) is a ptrace read that its profile denies.
 		cmdline, err := os.ReadFile(filepath.Join(pidDir, "cmdline"))
 		if err != nil {
 			continue
 		}
 		argv0, _, _ := bytes.Cut(cmdline, []byte{0})
-		if filepath.Base(string(argv0)) == serviceName {
+		if filepath.Base(string(argv0)) == serviceName && ProcessAppArmorLabel(pidDir) == label {
 			return pid, nil
 		}
 	}
 	return 0, fmt.Errorf("no process confined by %q: %w", label, ErrUnitNotRunning)
 }
 
-// ProcessAppArmorLabel returns the AppArmor label of the process at pidDir, or ""
-// if it cannot be read. Only processes of the current user are inspected, as reading
-// another user's label needs CAP_SYS_PTRACE, which strict confinement denies.
+// ProcessAppArmorLabel returns the AppArmor label of the process at pidDir, or "".
+// Only the current user's processes are read; others need CAP_SYS_PTRACE.
 func ProcessAppArmorLabel(pidDir string) string {
 	info, err := os.Stat(pidDir)
 	if err != nil {
