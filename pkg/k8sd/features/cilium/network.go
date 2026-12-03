@@ -248,6 +248,30 @@ func ApplyNetwork(ctx context.Context, snap snap.Snap, s mctypes.State, apiserve
 			},
 			"hostRoot": cgrMnt,
 		}
+		// Strict containerd drops CAP_SYS_MODULE from its bounding set; host modules load via snapd.
+		values["securityContext"] = map[string]any{
+			"capabilities": map[string]any{
+				"ciliumAgent": []string{
+					"CHOWN",
+					"KILL",
+					"NET_ADMIN",
+					"NET_RAW",
+					"IPC_LOCK",
+					"SYS_ADMIN",
+					"SYS_RESOURCE",
+					"DAC_OVERRIDE",
+					"FOWNER",
+					"SETGID",
+					"SETUID",
+					"SYSLOG",
+				},
+				"cleanCiliumState": []string{
+					"NET_ADMIN",
+					"SYS_ADMIN",
+					"SYS_RESOURCE",
+				},
+			},
+		}
 	} else {
 		pt, err := GetMountPropagationType("/sys")
 		if err != nil {
