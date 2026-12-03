@@ -80,11 +80,10 @@ func listConfinedProcesses(procRoot string) (map[string]processInfo, []string, e
 		}
 		procs[pid] = processInfo{parentPID: fields[1]}
 
-		if utils.ProcessAppArmorLabel(pidDir) != "snap.k8s.containerd" {
-			continue
-		}
+		// Match the command before the label, see utils.confinedServicePID.
 		cmdline, err := os.ReadFile(filepath.Join(pidDir, "cmdline"))
-		if err == nil && reBinaryCmd.Match(bytes.ReplaceAll(cmdline, []byte{0}, []byte{' '})) {
+		if err == nil && reBinaryCmd.Match(bytes.ReplaceAll(cmdline, []byte{0}, []byte{' '})) &&
+			utils.ProcessAppArmorLabel(pidDir) == "snap.k8s.containerd" {
 			shimPIDs = append(shimPIDs, pid)
 		}
 	}
