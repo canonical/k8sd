@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/canonical/k8sd/pkg/k8sd/types"
+	"github.com/canonical/k8sd/pkg/utils"
 	"github.com/canonical/microcluster/v3/microcluster/db"
 )
 
@@ -49,6 +50,9 @@ func SetClusterDNS(ctx context.Context, tx *sql.Tx, expected string, ip string) 
 		return false, nil
 	}
 
+	if current == "" && config.DNS.ServiceIPPinned == nil {
+		config.DNS.ServiceIPPinned = utils.Pointer(false)
+	}
 	config.Kubelet.ClusterDNS = &ip
 	if err := insertClusterConfig(ctx, tx, config); err != nil {
 		return false, err
