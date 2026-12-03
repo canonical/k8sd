@@ -12,6 +12,7 @@ import (
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chartutil"
 	kubefake "helm.sh/helm/v3/pkg/kube/fake"
+	releasepkg "helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage"
 	"helm.sh/helm/v3/pkg/storage/driver"
 )
@@ -48,17 +49,17 @@ data:
 	}
 }
 
-func newMemoryHelmClient(t *testing.T, baseDir string) (*client, *storage.Storage) {
+func newMemoryHelmClient(t *testing.T, baseDir string) (Client, *storage.Storage) {
 	t.Helper()
 	mem := driver.NewMemory()
 	mem.SetNamespace("kube-system")
 	store := storage.Init(mem)
 
-	c := &client{
-		manifestsBaseDir: baseDir,
-		timeout:          time.Minute,
-		maxHistory:       10,
-		newConfig: func(_ context.Context, _ string) (*action.Configuration, error) {
+	client := NewClientWithActionConfig(
+		baseDir,
+		time.Minute,
+		10,
+		func(_ context.Context, _ string) (*action.Configuration, error) {
 			return &action.Configuration{
 				Releases:     store,
 				Capabilities: chartutil.DefaultCapabilities.Copy(),
@@ -68,8 +69,17 @@ func newMemoryHelmClient(t *testing.T, baseDir string) (*client, *storage.Storag
 				Log: func(string, ...any) {},
 			}, nil
 		},
+	)
+	return client, store
+}
+
+func mustLastRelease(t *testing.T, store *storage.Storage, name string) *releasepkg.Release {
+	t.Helper()
+	rel, err := store.Last(name)
+	if err != nil {
+		t.Fatalf("failed to get last release %s: %v", name, err)
 	}
-	return c, store
+	return rel
 }
 
 func TestApply_SingleOwnerDropsRemovedAndOutOfBandValues(t *testing.T) {
@@ -201,4 +211,119 @@ func TestApply_RetainKeysPreservesSharedSubsectionsAndDropsRemovedKeys(t *testin
 	})
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(changed).To(BeFalse())
+}
+
+func TestGetDeployedConfig_NotInstalled(t *testing.T) {
+	g := NewWithT(t)
+	baseDir := t.TempDir()
+	chart := writeTestChart(t, baseDir, "charts/test", "0.1.0")
+	c, _ := newMemoryHelmClient(t, baseDir)
+
+	cfg, deployed, err := c.GetDeployedConfig(t.Context(), chart)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(deployed).To(BeFalse())
+	g.Expect(cfg).To(BeNil())
+}
+
+func TestGetDeployedConfig_PendingOrFailed(t *testing.T) {
+	g := NewWithT(t)
+	baseDir := t.TempDir()
+	chart := writeTestChart(t, baseDir, "charts/test", "0.1.0")
+	c, store := newMemoryHelmClient(t, baseDir)
+
+	_, err := c.Apply(t.Context(), chart, StatePresent, map[string]any{
+		"service": map[string]any{"clusterIP": "10.152.183.10"},
+	})
+	g.Expect(err).NotTo(HaveOccurred())
+
+	rel := mustLastRelease(t, store, chart.Name)
+	rel.Info.Status = releasepkg.StatusFailed
+	g.Expect(store.Update(rel)).To(Succeed())
+
+	cfg, deployed, err := c.GetDeployedConfig(t.Context(), chart)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(deployed).To(BeFalse())
+	g.Expect(cfg).To(BeNil())
+
+	rel.Info.Status = releasepkg.StatusPendingInstall
+	g.Expect(store.Update(rel)).To(Succeed())
+
+	cfg, deployed, err = c.GetDeployedConfig(t.Context(), chart)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(deployed).To(BeFalse())
+	g.Expect(cfg).To(BeNil())
+}
+
+func TestGetDeployedConfig_Deployed(t *testing.T) {
+	g := NewWithT(t)
+	baseDir := t.TempDir()
+	chart := writeTestChart(t, baseDir, "charts/test", "0.1.0")
+	c, _ := newMemoryHelmClient(t, baseDir)
+
+	values := map[string]any{
+		"service": map[string]any{
+			"clusterIP": "10.152.183.10",
+		},
+		"replicaCount": float64(2),
+	}
+	_, err := c.Apply(t.Context(), chart, StatePresent, values)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	cfg, deployed, err := c.GetDeployedConfig(t.Context(), chart)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(deployed).To(BeTrue())
+	g.Expect(cfg).To(HaveKey("service"))
+	svc, ok := cfg["service"].(map[string]any)
+	g.Expect(ok).To(BeTrue())
+	g.Expect(svc["clusterIP"]).To(Equal("10.152.183.10"))
+
+	// Mutating the returned map does not alter stored release state.
+	svc["clusterIP"] = "mutated"
+	cfg2, deployed2, err := c.GetDeployedConfig(t.Context(), chart)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(deployed2).To(BeTrue())
+	svc2 := cfg2["service"].(map[string]any)
+	g.Expect(svc2["clusterIP"]).To(Equal("10.152.183.10"))
+}
+
+func TestGetDeployedConfig_FailedRevisionOverDeployedRevisionReturnsDeployedConfig(t *testing.T) {
+	g := NewWithT(t)
+	baseDir := t.TempDir()
+	chart := writeTestChart(t, baseDir, "charts/test", "0.1.0")
+	c, store := newMemoryHelmClient(t, baseDir)
+
+	values := map[string]any{
+		"service": map[string]any{
+			"clusterIP": "10.152.183.10",
+		},
+	}
+	_, err := c.Apply(t.Context(), chart, StatePresent, values)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	rel1 := mustLastRelease(t, store, chart.Name)
+	g.Expect(rel1.Version).To(Equal(1))
+	g.Expect(rel1.Info.Status).To(Equal(releasepkg.StatusDeployed))
+
+	rel2 := &releasepkg.Release{
+		Name:      chart.Name,
+		Namespace: chart.Namespace,
+		Version:   2,
+		Info: &releasepkg.Info{
+			Status: releasepkg.StatusFailed,
+		},
+		Config: map[string]any{
+			"service": map[string]any{
+				"clusterIP": "10.152.183.99",
+			},
+		},
+	}
+	g.Expect(store.Create(rel2)).To(Succeed())
+
+	// A newer failed revision does not hide the active deployed revision.
+	cfg, deployed, err := c.GetDeployedConfig(t.Context(), chart)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(deployed).To(BeTrue())
+	g.Expect(cfg).To(HaveKey("service"))
+	svc := cfg["service"].(map[string]any)
+	g.Expect(svc["clusterIP"]).To(Equal("10.152.183.10"))
 }
