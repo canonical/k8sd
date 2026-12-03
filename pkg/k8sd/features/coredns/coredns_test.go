@@ -244,6 +244,19 @@ func TestEnabledServiceIPTaken(t *testing.T) {
 		g.Expect(helmM.ApplyCalledWith[0].Values["service"]).To(HaveKeyWithValue("clusterIP", ""))
 	})
 
+	t.Run("UnpinnedStoredIPFreeReusesLiveCoreDNS", func(t *testing.T) {
+		g := NewWithT(t)
+
+		helmM, status, ip, err := apply(ptr.To(false), service("kube-system", "coredns", newIP))
+
+		g.Expect(err).To(Not(HaveOccurred()))
+		g.Expect(ip).To(Equal(newIP))
+		g.Expect(status.Enabled).To(BeTrue())
+		g.Expect(status.Message).To(Equal("enabled at " + newIP))
+		g.Expect(helmM.ApplyCalledWith).To(HaveLen(1))
+		g.Expect(helmM.ApplyCalledWith[0].Values["service"]).To(HaveKeyWithValue("clusterIP", newIP))
+	})
+
 	for name, pinned := range map[string]*bool{"Pinned": ptr.To(true), "PinUnknown": nil} {
 		t.Run(name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -473,6 +486,55 @@ func TestApplyDNS_DynamicBootstrap_SecondReconcileKeepsRevision1(t *testing.T) {
 	rel, err = store.Last(coredns.Chart.Name)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(rel.(*releasev1.Release).Version).To(Equal(2))
+}
+
+func TestApplyDNS_RecoverySaveFailureRetry_ReusesLiveClusterIP(t *testing.T) {
+	g := NewWithT(t)
+	baseDir := t.TempDir()
+	writeTestCoreDNSChart(t, baseDir, "1.47.0")
+
+	helmClient, store := helmtest.NewMemoryClient(baseDir, "kube-system")
+
+	const storedIP, recoveredIP = "10.152.183.10", "10.152.183.20"
+	otherSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "default"},
+		Spec:       corev1.ServiceSpec{ClusterIP: storedIP, ClusterIPs: []string{storedIP}},
+	}
+	clientset := fake.NewSimpleClientset(otherSvc, corednsServiceWithIP(recoveredIP))
+	snapM := &snapmock.Snap{
+		Mock: snapmock.Mock{
+			HelmClient:       helmClient,
+			KubernetesClient: &kubernetes.Client{Interface: clientset},
+		},
+	}
+
+	dns := types.DNS{Enabled: ptr.To(true), ServiceIPPinned: ptr.To(false)}
+	kubelet := types.Kubelet{ClusterDNS: ptr.To(storedIP)}
+
+	status, ip, err := coredns.ApplyDNS(t.Context(), snapM, dns, kubelet, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(ip).To(Equal(recoveredIP))
+	g.Expect(status.Enabled).To(BeTrue())
+
+	rel, err := store.Last(coredns.Chart.Name)
+	g.Expect(err).NotTo(HaveOccurred())
+	relObj := rel.(*releasev1.Release)
+	g.Expect(relObj.Version).To(Equal(1))
+	g.Expect(relObj.Config["service"].(map[string]any)["clusterIP"]).To(Equal(""))
+
+	// Saving recoveredIP failed so ClusterDNS still holds storedIP, which becomes free before the retry.
+	g.Expect(clientset.CoreV1().Services("default").Delete(t.Context(), "other", metav1.DeleteOptions{})).To(Succeed())
+
+	status, ip, err = coredns.ApplyDNS(t.Context(), snapM, dns, kubelet, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(ip).To(Equal(recoveredIP))
+	g.Expect(status.Enabled).To(BeTrue())
+
+	rel, err = store.Last(coredns.Chart.Name)
+	g.Expect(err).NotTo(HaveOccurred())
+	relObj = rel.(*releasev1.Release)
+	g.Expect(relObj.Version).To(Equal(1))
+	g.Expect(relObj.Config["service"].(map[string]any)["clusterIP"]).To(Equal(""))
 }
 
 func TestApplyDNS_NullAndOmittedClusterIP_KeepsRevision1(t *testing.T) {

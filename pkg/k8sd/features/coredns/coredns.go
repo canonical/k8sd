@@ -272,7 +272,19 @@ func serviceIP(ctx context.Context, client *kubernetes.Client, dns types.DNS, ku
 	if err != nil {
 		return "", fmt.Errorf("failed to check whether DNS service IP %s is in use: %w", ip, err)
 	}
-	if !found || (svc.Namespace == Chart.Namespace && svc.Name == "coredns") {
+	if !found {
+		if !dns.GetServiceIPPinned() {
+			liveIP, err := client.GetServiceClusterIP(ctx, "coredns", Chart.Namespace)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return "", fmt.Errorf("failed to retrieve the coredns service: %w", err)
+			}
+			if liveIP != "" && liveIP != corev1.ClusterIPNone {
+				return liveIP, nil
+			}
+		}
+		return ip, nil
+	}
+	if svc.Namespace == Chart.Namespace && svc.Name == "coredns" {
 		return ip, nil
 	}
 
