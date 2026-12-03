@@ -99,3 +99,29 @@ func TestTryCleanupContainerdPaths_RemovesDirAndLockfile(t *testing.T) {
 		g.Expect(err).ToNot(HaveOccurred())
 	})
 }
+
+func TestTryCleanupContainerdPaths_SkipsUnderStrict(t *testing.T) {
+	ctx := context.Background()
+	g := NewWithT(t)
+
+	lockFilesDir := t.TempDir()
+	containerdRootDir := filepath.Join(t.TempDir(), "containerd")
+	g.Expect(os.MkdirAll(containerdRootDir, 0o755)).To(Succeed())
+	lockFile := filepath.Join(lockFilesDir, "containerd-root-dir")
+	g.Expect(os.WriteFile(lockFile, []byte(containerdRootDir), 0o644)).To(Succeed())
+
+	s := &mock.Snap{
+		Mock: mock.Mock{
+			Strict:            true,
+			LockFilesDir:      lockFilesDir,
+			ContainerdRootDir: containerdRootDir,
+		},
+	}
+
+	internal.TryCleanupContainerdPaths(ctx, s)
+
+	_, err := os.Stat(containerdRootDir)
+	g.Expect(err).ToNot(HaveOccurred())
+	_, err = os.Stat(lockFile)
+	g.Expect(err).ToNot(HaveOccurred())
+}

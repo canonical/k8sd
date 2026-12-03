@@ -17,6 +17,13 @@ import (
 func TryCleanupContainerdPaths(ctx context.Context, s snap.Snap) {
 	log := log.FromContext(ctx)
 
+	if s.Strict() {
+		// snapd removes $SNAP_COMMON on purge, and deleting files owned by container
+		// UIDs here needs CAP_FOWNER, which strict confinement doesn't grant.
+		log.Info("Skipping containerd data directory cleanup under strict confinement")
+		return
+	}
+
 	snaputil.ForEachContainerdPath(ctx, s, func(lockpath string, dirpath string) error {
 		log.Info("Cleaning up containerd data directory", "directory", dirpath)
 
