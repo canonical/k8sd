@@ -92,4 +92,73 @@ func TestSetDefaults(t *testing.T) {
 		// When network is disabled, kube-proxy-enabled should default to true
 		g.Expect(cfg.Network.GetKubeProxyEnabled()).To(BeTrue())
 	})
+
+	t.Run("DNSEnabledDefaultCIDR", func(t *testing.T) {
+		g := NewWithT(t)
+		cfg := types.ClusterConfig{
+			DNS: types.DNS{
+				Enabled: utils.Pointer(true),
+			},
+		}
+		cfg.SetDefaults()
+		g.Expect(cfg.Kubelet.GetClusterDNS()).To(Equal("10.152.183.10"))
+	})
+
+	t.Run("DNSEnabledCustomDualStackCIDR", func(t *testing.T) {
+		t.Run("IPv4First", func(t *testing.T) {
+			g := NewWithT(t)
+			cfg := types.ClusterConfig{
+				Network: types.Network{
+					ServiceCIDR: utils.Pointer("10.96.0.0/12,fd01::/108"),
+				},
+				DNS: types.DNS{
+					Enabled: utils.Pointer(true),
+				},
+			}
+			cfg.SetDefaults()
+			g.Expect(cfg.Kubelet.GetClusterDNS()).To(Equal("10.96.0.10"))
+		})
+
+		t.Run("IPv6First", func(t *testing.T) {
+			g := NewWithT(t)
+			cfg := types.ClusterConfig{
+				Network: types.Network{
+					ServiceCIDR: utils.Pointer("fd01::/108,10.96.0.0/12"),
+				},
+				DNS: types.DNS{
+					Enabled: utils.Pointer(true),
+				},
+			}
+			cfg.SetDefaults()
+			g.Expect(cfg.Kubelet.GetClusterDNS()).To(Equal("fd01::a"))
+		})
+	})
+
+	t.Run("DNSEnabledExplicitClusterDNS", func(t *testing.T) {
+		g := NewWithT(t)
+		cfg := types.ClusterConfig{
+			DNS: types.DNS{
+				Enabled: utils.Pointer(true),
+			},
+			Kubelet: types.Kubelet{
+				ClusterDNS: utils.Pointer("10.152.183.50"),
+			},
+		}
+		cfg.SetDefaults()
+		g.Expect(cfg.Kubelet.GetClusterDNS()).To(Equal("10.152.183.50"))
+	})
+
+	t.Run("DNSEnabledSmallServiceCIDR", func(t *testing.T) {
+		g := NewWithT(t)
+		cfg := types.ClusterConfig{
+			Network: types.Network{
+				ServiceCIDR: utils.Pointer("10.152.183.0/28"),
+			},
+			DNS: types.DNS{
+				Enabled: utils.Pointer(true),
+			},
+		}
+		cfg.SetDefaults()
+		g.Expect(cfg.Kubelet.ClusterDNS).To(BeNil())
+	})
 }
