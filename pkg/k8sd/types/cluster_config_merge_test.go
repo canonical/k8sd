@@ -483,7 +483,12 @@ func TestMergeClusterConfig_Scenarios(t *testing.T) {
 			g := NewWithT(t)
 
 			// defaults for validation
+			// Preserve post-bootstrap DNS-enabled configs that have not been assigned a cluster DNS IP yet.
+			keepEmptyClusterDNS := tc.old.DNS.GetEnabled() && tc.old.Kubelet.ClusterDNS == nil
 			tc.old.SetDefaults()
+			if keepEmptyClusterDNS {
+				tc.old.Kubelet.ClusterDNS = nil
+			}
 			tc.expectMerged.SetDefaults()
 
 			merged, err := types.MergeClusterConfig(tc.old, tc.new)
