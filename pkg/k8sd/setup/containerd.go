@@ -113,6 +113,9 @@ func Containerd(snap snap.Snap, extraContainerdConfig map[string]any, extraArgs 
 		snap.ContainerdRegistryConfigDir(),
 		defaultPauseImage,
 	)
+	if snap.Strict() {
+		configToml["plugins"].(map[string]any)["io.containerd.grpc.v1.cri"].(map[string]any)["unset_seccomp_profile"] = "runtime/default"
+	}
 
 	if err := mergo.Merge(&configToml, extraContainerdConfig, mergo.WithAppendSlice, mergo.WithOverride); err != nil {
 		return fmt.Errorf("failed to merge containerd config.toml overrides: %w", err)
