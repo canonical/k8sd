@@ -298,6 +298,19 @@ func TestMergeClusterConfig_Scenarios(t *testing.T) {
 			},
 		},
 		{
+			name: "Kubelet/EnableDNSAfterBootstrapLeavesClusterDNSEmpty",
+			new: types.ClusterConfig{
+				DNS: types.DNS{
+					Enabled: utils.Pointer(true),
+				},
+			},
+			expectMerged: types.ClusterConfig{
+				DNS: types.DNS{
+					Enabled: utils.Pointer(true),
+				},
+			},
+		},
+		{
 			name: "Kubelet/RejectEnableDNSWithExternalClusterDNS",
 			old: types.ClusterConfig{
 				Kubelet: types.Kubelet{
@@ -484,12 +497,15 @@ func TestMergeClusterConfig_Scenarios(t *testing.T) {
 
 			// defaults for validation
 			// Preserve post-bootstrap DNS-enabled configs that have not been assigned a cluster DNS IP yet.
-			keepEmptyClusterDNS := tc.old.DNS.GetEnabled() && tc.old.Kubelet.ClusterDNS == nil
-			tc.old.SetDefaults()
-			if keepEmptyClusterDNS {
-				tc.old.Kubelet.ClusterDNS = nil
+			setDefaultsKeepEmptyDNS := func(cfg *types.ClusterConfig) {
+				keepEmpty := cfg.DNS.GetEnabled() && cfg.Kubelet.ClusterDNS == nil
+				cfg.SetDefaults()
+				if keepEmpty {
+					cfg.Kubelet.ClusterDNS = nil
+				}
 			}
-			tc.expectMerged.SetDefaults()
+			setDefaultsKeepEmptyDNS(&tc.old)
+			setDefaultsKeepEmptyDNS(&tc.expectMerged)
 
 			merged, err := types.MergeClusterConfig(tc.old, tc.new)
 			if tc.expectErr {
