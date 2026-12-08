@@ -124,7 +124,7 @@ func (c *NodeConfigurationController) reconcile(ctx context.Context, configMap *
 		}
 	}
 
-	mustRestartKubelet, err := snaputil.UpdateServiceArguments(c.snap, "kubelet", updateArgs, deleteArgs)
+	mustRestartKubelet, err := snaputil.UpdateKubeletArguments(c.snap, updateArgs, deleteArgs)
 	if err != nil {
 		return fmt.Errorf("failed to update kubelet arguments: %w", err)
 	}

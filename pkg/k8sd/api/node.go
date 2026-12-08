@@ -35,7 +35,7 @@ func (e *Endpoints) getNodeStatus(s mctypes.State, r *http.Request) mctypes.Resp
 
 // getNodeTaints retrieves the taints of the local node.
 func getNodeTaints(snap snap.Snap) ([]string, error) {
-	taintsStr, err := snaputil.GetServiceArgument(snap, "kubelet", "--register-with-taints")
+	taintsStr, err := snaputil.GetKubeletArgument(snap, "--register-with-taints")
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil

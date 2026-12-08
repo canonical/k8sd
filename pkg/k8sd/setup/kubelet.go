@@ -2,6 +2,7 @@ package setup
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"path/filepath"
 	"strings"
@@ -89,14 +90,16 @@ func kubelet(snap snap.Snap, hostname string, nodeIPs []net.IP, clusterDNS strin
 	if len(ips) > 0 {
 		args["--node-ip"] = strings.Join(ips, ",")
 	}
-	if _, err := snaputil.UpdateServiceArguments(snap, "kubelet", args, nil); err != nil {
-		return fmt.Errorf("failed to render arguments file: %w", err)
-	}
 
-	// Apply extra arguments after the defaults, so they can override them.
+	// Apply extra arguments over the defaults, so they can override them. Both are written in a single update,
+	// so that a user-provided --config keeps all arguments on the command line.
 	updateArgs, deleteArgs := utils.ServiceArgsFromMap(extraArgs)
-	if _, err := snaputil.UpdateServiceArguments(snap, "kubelet", updateArgs, deleteArgs); err != nil {
-		return fmt.Errorf("failed to write arguments file: %w", err)
+	maps.Copy(args, updateArgs)
+	for _, arg := range deleteArgs {
+		delete(args, arg)
+	}
+	if _, err := snaputil.UpdateKubeletArguments(snap, args, deleteArgs); err != nil {
+		return fmt.Errorf("failed to render kubelet arguments: %w", err)
 	}
 	return nil
 }

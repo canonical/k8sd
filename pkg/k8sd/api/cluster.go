@@ -15,6 +15,7 @@ import (
 	"github.com/canonical/k8sd/pkg/k8sd/features"
 	"github.com/canonical/k8sd/pkg/k8sd/types"
 	"github.com/canonical/k8sd/pkg/log"
+	snaputil "github.com/canonical/k8sd/pkg/snap/util"
 	"github.com/canonical/k8sd/pkg/utils"
 	mctypes "github.com/canonical/microcluster/v3/microcluster/types"
 )
@@ -123,7 +124,13 @@ func (e *Endpoints) checkKubeletClusterDNS(ctx context.Context, client *kubernet
 		return fmt.Errorf("failed to get args for kubelet: %w", err)
 	}
 
-	argsDNS := serviceArgs["--cluster-dns"]
+	argsDNS, ok := serviceArgs["--cluster-dns"]
+	if !ok {
+		// kubelet reads clusterDNS from its configuration file
+		if argsDNS, err = snaputil.GetKubeletArgument(e.provider.Snap(), "--cluster-dns"); err != nil {
+			return fmt.Errorf("failed to get kubelet cluster DNS: %w", err)
+		}
+	}
 
 	if argsDNS != corednsClusterIP {
 		return fmt.Errorf("kubelet --cluster-dns %q does not match coredns service clusterIP %q", argsDNS, corednsClusterIP)
