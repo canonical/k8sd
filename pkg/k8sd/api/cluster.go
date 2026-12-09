@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	apiv2 "github.com/canonical/k8s-snap-api/v2/api"
 	"github.com/canonical/k8sd/pkg/client/kubernetes"
@@ -15,7 +16,6 @@ import (
 	"github.com/canonical/k8sd/pkg/k8sd/features"
 	"github.com/canonical/k8sd/pkg/k8sd/types"
 	"github.com/canonical/k8sd/pkg/log"
-	"github.com/canonical/k8sd/pkg/utils"
 	mctypes "github.com/canonical/microcluster/v3/microcluster/types"
 )
 
@@ -41,7 +41,7 @@ func (e *Endpoints) getClusterStatus(s mctypes.State, r *http.Request) mctypes.R
 		return mctypes.InternalError(fmt.Errorf("failed to create k8s client: %w", err))
 	}
 
-	ready, err := e.clusterIsReady(ctx, config, client)
+	ready, err := e.clusterIsReady(ctx, strings.ToLower(s.Name()), config, client)
 	if err != nil {
 		return mctypes.InternalError(err)
 	}
@@ -78,8 +78,8 @@ func (e *Endpoints) getClusterStatus(s mctypes.State, r *http.Request) mctypes.R
 	})
 }
 
-// clusterIsReady reports whether the cluster is ready.
-func (e *Endpoints) clusterIsReady(ctx context.Context, config types.ClusterConfig, client *kubernetes.Client) (bool, error) {
+// clusterIsReady reports whether the cluster is ready. nodeName is the Kubernetes node name of the local node.
+func (e *Endpoints) clusterIsReady(ctx context.Context, nodeName string, config types.ClusterConfig, client *kubernetes.Client) (bool, error) {
 	log := log.FromContext(ctx)
 
 	ready, err := client.HasReadyNodes(ctx)
@@ -88,8 +88,8 @@ func (e *Endpoints) clusterIsReady(ctx context.Context, config types.ClusterConf
 	}
 
 	if config.DNS.GetEnabled() {
-		if err := e.checkKubeletClusterDNS(ctx, client); err != nil {
-			log.Error(err, "kubelet does not have correct --cluster-dns arg")
+		if err := e.checkKubeletClusterDNS(ctx, nodeName, client); err != nil {
+			log.Error(err, "kubelet does not have the correct cluster DNS")
 			ready = false
 		}
 	}
@@ -104,9 +104,9 @@ func (e *Endpoints) clusterIsReady(ctx context.Context, config types.ClusterConf
 	return ready, nil
 }
 
-// checkKubeletClusterDNS checks if --cluster-dns argument of the running kubelet service
+// checkKubeletClusterDNS checks if the cluster DNS of the running kubelet of the local node
 // matches the coredns service clusterIP.
-func (e *Endpoints) checkKubeletClusterDNS(ctx context.Context, client *kubernetes.Client) error {
+func (e *Endpoints) checkKubeletClusterDNS(ctx context.Context, nodeName string, client *kubernetes.Client) error {
 	// this is similar to what we do in the coredns feature to get the cluster IP and update kubelet.
 	// note that this is a bit brittle and might break if we change e.g. the coredns service name or namespace.
 	corednsClusterIP, err := client.GetServiceClusterIP(ctx, "coredns", "kube-system")
@@ -118,15 +118,13 @@ func (e *Endpoints) checkKubeletClusterDNS(ctx context.Context, client *kubernet
 		return errors.New("coredns does not have a cluster IP yet")
 	}
 
-	serviceArgs, err := utils.RunningServiceArgs(ctx, "kubelet")
+	clusterDNS, err := client.GetKubeletClusterDNS(ctx, nodeName)
 	if err != nil {
-		return fmt.Errorf("failed to get args for kubelet: %w", err)
+		return err
 	}
 
-	argsDNS := serviceArgs["--cluster-dns"]
-
-	if argsDNS != corednsClusterIP {
-		return fmt.Errorf("kubelet --cluster-dns %q does not match coredns service clusterIP %q", argsDNS, corednsClusterIP)
+	if kubeletDNS := strings.Join(clusterDNS, ","); kubeletDNS != corednsClusterIP {
+		return fmt.Errorf("kubelet cluster DNS %q does not match coredns service clusterIP %q", kubeletDNS, corednsClusterIP)
 	}
 
 	return nil

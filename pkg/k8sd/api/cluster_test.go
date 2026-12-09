@@ -66,7 +66,7 @@ func TestClusterIsReadyNetworkGate(t *testing.T) {
 				},
 			}
 
-			ready, err := e.clusterIsReady(context.Background(), types.ClusterConfig{
+			ready, err := e.clusterIsReady(context.Background(), "test-node", types.ClusterConfig{
 				Network: types.Network{Enabled: utils.Pointer(tc.networkEnabled)},
 			}, client)
 

@@ -28,16 +28,21 @@ type ServiceArgsControllerOpts struct {
 	// for the named service. Returns nil, nil when the process is not running.
 	// Defaults to a systemd-based implementation when nil.
 	GetRunningArgs func(ctx context.Context, serviceName string) (map[string]string, error)
+	// GetStartTime returns when the running process of the named service started.
+	// Defaults to a systemd-based implementation when nil.
+	GetStartTime func(ctx context.Context, serviceName string) (time.Time, error)
 }
 
 // ServiceArgsController periodically compares each service's args file against the
 // arguments of the running process and restarts any service whose arguments have drifted.
+// It also restarts kubelet when one of its configuration files changed after kubelet started.
 type ServiceArgsController struct {
 	snap           snap.Snap
 	services       []string
 	triggerCh      <-chan time.Time
 	reconciledCh   chan struct{}
 	getRunningArgs func(ctx context.Context, serviceName string) (map[string]string, error)
+	getStartTime   func(ctx context.Context, serviceName string) (time.Time, error)
 }
 
 // NewServiceArgsController creates a new ServiceArgsController.
@@ -45,12 +50,16 @@ func NewServiceArgsController(opts ServiceArgsControllerOpts) *ServiceArgsContro
 	if opts.GetRunningArgs == nil {
 		opts.GetRunningArgs = utils.RunningServiceArgs
 	}
+	if opts.GetStartTime == nil {
+		opts.GetStartTime = utils.RunningServiceStartTime
+	}
 	return &ServiceArgsController{
 		snap:           opts.Snap,
 		services:       opts.Services,
 		triggerCh:      opts.TriggerCh,
 		reconciledCh:   make(chan struct{}, 1),
 		getRunningArgs: opts.GetRunningArgs,
+		getStartTime:   opts.GetStartTime,
 	}
 }
 
@@ -100,11 +109,17 @@ func (c *ServiceArgsController) reconcile(ctx context.Context) error {
 			log.Error(err, "failed to compare arguments", "service", svc)
 			continue
 		}
+		if !differs && svc == "kubelet" {
+			if differs, err = c.kubeletConfigChanged(ctx); err != nil {
+				log.Error(err, "failed to check kubelet configuration files", "service", svc)
+				continue
+			}
+		}
 		if !differs {
 			continue
 		}
 
-		log.Info("service arguments have drifted from args file, restarting", "service", svc)
+		log.Info("service arguments or configuration have drifted from the running service, restarting", "service", svc)
 		var restartErr error
 		if svc == "kube-proxy" {
 			restartErr = snaputil.RestartKubeProxyIfEnabled(ctx, c.snap)
@@ -146,6 +161,37 @@ func (c *ServiceArgsController) serviceArgsDiffer(ctx context.Context, serviceNa
 	}
 	for key, desiredVal := range desiredArgs {
 		if actualArgs[key] != desiredVal {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// kubeletConfigChanged returns true if a kubelet configuration file, or the drop-in directory,
+// was modified after the running kubelet started. Returns false if kubelet is not running.
+func (c *ServiceArgsController) kubeletConfigChanged(ctx context.Context) (bool, error) {
+	files, err := snaputil.KubeletConfigFiles(c.snap)
+	if err != nil || len(files) == 0 {
+		return false, err
+	}
+
+	started, err := c.getStartTime(ctx, "kubelet")
+	if err != nil {
+		if errors.Is(err, utils.ErrUnitNotRunning) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to get kubelet start time: %w", err)
+	}
+
+	for _, file := range files {
+		info, err := os.Stat(file)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return false, fmt.Errorf("failed to stat %s: %w", file, err)
+		}
+		if info.ModTime().After(started) {
 			return true, nil
 		}
 	}

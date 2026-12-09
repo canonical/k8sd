@@ -8,6 +8,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // ServiceArgsFromMap processes a map of string pointers and categorizes them into update and delete lists.
@@ -104,6 +107,40 @@ func RunningServiceArgs(ctx context.Context, serviceName string) (map[string]str
 		}
 	}
 	return args, nil
+}
+
+// RunningServiceStartTime returns when the main process of the running snap service unit started.
+// Returns ErrUnitNotRunning if the unit is not active.
+func RunningServiceStartTime(ctx context.Context, serviceName string) (time.Time, error) {
+	unitName := fmt.Sprintf("snap.k8s.%s.service", serviceName)
+
+	activeState, err := getUnitActiveState(ctx, unitName)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to get unit %q ActiveState: %w", unitName, err)
+	}
+	if activeState != ActiveStateActive {
+		return time.Time{}, fmt.Errorf("%q: %w", unitName, ErrUnitNotRunning)
+	}
+
+	out, err := HostCommandContext(ctx, "systemctl", "show", unitName, "--property=ExecMainStartTimestampMonotonic", "--value").Output()
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to query ExecMainStartTimestampMonotonic for unit %q: %w", unitName, err)
+	}
+	startedUsec, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to parse start time %q of unit %q: %w", string(out), unitName, err)
+	}
+	if startedUsec == 0 {
+		return time.Time{}, fmt.Errorf("%q: %w", unitName, ErrUnitNotRunning)
+	}
+
+	// systemd reports the start time on the monotonic clock, convert it to wall-clock time.
+	var now unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &now); err != nil {
+		return time.Time{}, fmt.Errorf("failed to read monotonic clock: %w", err)
+	}
+	sinceStart := time.Duration(now.Nano()) - time.Duration(startedUsec)*time.Microsecond
+	return time.Now().Add(-sinceStart), nil
 }
 
 type LoadState string
