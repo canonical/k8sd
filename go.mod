@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	dario.cat/mergo v1.0.2
 	github.com/canonical/k8s-snap-api/v2 v2.2.1
-	github.com/canonical/lxd v0.0.0-20261207213049-3006965dd654
+	github.com/canonical/lxd v0.0.0-20261208161245-04117692c8db
 	github.com/canonical/microcluster/v3 v3.1.3
 	github.com/go-logr/logr v1.4.4
 	github.com/mitchellh/mapstructure v1.5.0
