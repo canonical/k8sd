@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/canonical/k8sd/pkg/snap"
 	"github.com/canonical/k8sd/pkg/snap/mock"
 	snaputil "github.com/canonical/k8sd/pkg/snap/util"
+	"github.com/canonical/k8sd/pkg/utils"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,9 +41,13 @@ func TestConfigPropagation(t *testing.T) {
 	g.Expect(err).To(Not(HaveOccurred()))
 
 	tests := []struct {
-		name          string
-		configmap     *corev1.ConfigMap
+		name      string
+		configmap *corev1.ConfigMap
+		// args is written to the kubelet arguments file before the reconcile, if set.
+		args string
+		// expectArgs are the effective kubelet settings: the flag if set, else the kubelet configuration.
 		expectArgs    map[string]string
+		expectConfig  map[string]any
 		expectRestart bool
 		privKey       *rsa.PrivateKey
 		pubKey        *rsa.PublicKey
@@ -179,6 +186,24 @@ func TestConfigPropagation(t *testing.T) {
 			pubKey:        &privKey.PublicKey,
 			expectRestart: false,
 		},
+		{
+			// kubelet still gets the cluster domain as a flag, which overrides the configuration files.
+			name: "UpdateFlag",
+			configmap: &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "k8sd-config", Namespace: "kube-system"},
+				Data: map[string]string{
+					"cluster-domain": "test-cluster3.local",
+				},
+			},
+			args: "--cluster-domain=\"flag.local\"\n--cloud-provider=\"provider\"\n",
+			expectArgs: map[string]string{
+				"--cluster-domain": "test-cluster3.local",
+				"--cluster-dns":    "10.152.1.1",
+				"--cloud-provider": "provider",
+			},
+			expectConfig:  map[string]any{"clusterDomain": "test-cluster3.local"},
+			expectRestart: true,
+		},
 	}
 
 	tmpDir := t.TempDir()
@@ -202,6 +227,9 @@ func TestConfigPropagation(t *testing.T) {
 	}
 
 	g.Expect(setup.EnsureAllDirectories(s)).To(Succeed())
+	// a node with the kubelet configuration files
+	_, err = snaputil.WriteKubeletConfig(s, map[string]any{})
+	g.Expect(err).To(Not(HaveOccurred()))
 
 	ctrl := controllers.NewNodeConfigurationController(s, func() {}, 2*time.Minute)
 
@@ -237,6 +265,10 @@ func TestConfigPropagation(t *testing.T) {
 				g.Expect(err).To(Not(HaveOccurred()))
 			}
 
+			if tc.args != "" {
+				g.Expect(os.WriteFile(filepath.Join(s.Mock.ServiceArgumentsDir, "kubelet"), []byte(tc.args), 0o600)).To(Succeed())
+			}
+
 			watcher.Add(tc.configmap)
 
 			keyCh <- tc.pubKey
@@ -248,9 +280,12 @@ func TestConfigPropagation(t *testing.T) {
 			}
 
 			for ekey, evalue := range tc.expectArgs {
-				val, err := snaputil.GetKubeletArgument(s, ekey)
-				g.Expect(err).To(Not(HaveOccurred()))
-				g.Expect(val).To(Equal(evalue))
+				g.Expect(kubeletSetting(g, s, ekey)).To(Equal(evalue), ekey)
+			}
+			config, err := snaputil.KubeletConfig(s)
+			g.Expect(err).To(Not(HaveOccurred()))
+			for ekey, evalue := range tc.expectConfig {
+				g.Expect(config).To(HaveKeyWithValue(ekey, evalue))
 			}
 
 			if tc.expectRestart {
@@ -260,6 +295,32 @@ func TestConfigPropagation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// kubeletSetting returns the value kubelet uses for a setting: the flag if set, else the kubelet configuration.
+func kubeletSetting(g Gomega, s snap.Snap, flag string) string {
+	args, err := utils.ParseArgumentFile(filepath.Join(s.ServiceArgumentsDir(), "kubelet"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		g.Expect(err).To(Not(HaveOccurred()))
+	}
+	if v, ok := args[flag]; ok {
+		return v
+	}
+	config, err := snaputil.KubeletConfig(s)
+	g.Expect(err).To(Not(HaveOccurred()))
+	switch flag {
+	case "--cluster-dns":
+		servers, _ := config["clusterDNS"].([]any)
+		var result []string
+		for _, server := range servers {
+			result = append(result, server.(string))
+		}
+		return strings.Join(result, ",")
+	case "--cluster-domain":
+		domain, _ := config["clusterDomain"].(string)
+		return domain
+	}
+	return ""
 }
 
 func TestKubeProxyEnabled(t *testing.T) {

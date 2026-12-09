@@ -2,6 +2,7 @@ package kubernetes
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	v1 "k8s.io/api/core/v1"
@@ -13,6 +14,25 @@ import (
 
 func (c *Client) GetNode(ctx context.Context, nodeName string) (*v1.Node, error) {
 	return c.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+}
+
+// GetKubeletClusterDNS returns the cluster DNS servers that the running kubelet of a node uses.
+// It reads the effective kubelet configuration from the kubelet /configz endpoint, which reflects
+// the configuration files and the command-line flags.
+func (c *Client) GetKubeletClusterDNS(ctx context.Context, nodeName string) ([]string, error) {
+	b, err := c.CoreV1().RESTClient().Get().Resource("nodes").Name(nodeName).SubResource("proxy").Suffix("configz").DoRaw(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get kubelet configuration of node %q: %w", nodeName, err)
+	}
+	var configz struct {
+		KubeletConfig struct {
+			ClusterDNS []string `json:"clusterDNS"`
+		} `json:"kubeletconfig"`
+	}
+	if err := json.Unmarshal(b, &configz); err != nil {
+		return nil, fmt.Errorf("failed to parse kubelet configuration of node %q: %w", nodeName, err)
+	}
+	return configz.KubeletConfig.ClusterDNS, nil
 }
 
 // NodeRegistered returns true if the named node's Node object exists in the

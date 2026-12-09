@@ -10,6 +10,7 @@ import (
 	apiv1_annotations "github.com/canonical/k8s-snap-api/v2/api/annotations"
 	upgradesv1alpha "github.com/canonical/k8s-snap-api/v2/api/v1alpha"
 	databaseutil "github.com/canonical/k8sd/pkg/k8sd/database/util"
+	"github.com/canonical/k8sd/pkg/k8sd/setup"
 	"github.com/canonical/k8sd/pkg/log"
 	snaputil "github.com/canonical/k8sd/pkg/snap/util"
 	upgradepkg "github.com/canonical/k8sd/pkg/upgrade"
@@ -32,7 +33,7 @@ func (a *App) postRefreshHook(ctx context.Context, s mctypes.State) error {
 		return fmt.Errorf("failed to update node IP addresses: %w", err)
 	}
 
-	if err := a.migrateKubeletArguments(ctx); err != nil {
+	if err := a.migrateKubeletArguments(ctx, s); err != nil {
 		return fmt.Errorf("failed to migrate kubelet arguments: %w", err)
 	}
 
@@ -143,7 +144,7 @@ func (a *App) updateNodeIPAddresses(ctx context.Context, s mctypes.State) error 
 	}
 	if len(ips) > 0 {
 		args := map[string]string{"--node-ip": strings.Join(ips, ",")}
-		mustRestartKubelet, err := snaputil.UpdateKubeletArguments(snap, args, nil)
+		mustRestartKubelet, err := snaputil.UpdateServiceArguments(snap, "kubelet", args, nil)
 		if err != nil {
 			return fmt.Errorf("failed to render arguments file: %w", err)
 		}
@@ -171,16 +172,36 @@ func (a *App) updateNodeIPAddresses(ctx context.Context, s mctypes.State) error 
 // their args file, causing kubelet to fail to start with the 1.37 binary.
 //
 // Flags deprecated in favour of the kubelet configuration file are moved to the
-// KubeletConfiguration file managed by k8sd.
-func (a *App) migrateKubeletArguments(ctx context.Context) error {
+// kubelet configuration files, see setup.MigrateKubeletArguments.
+func (a *App) migrateKubeletArguments(ctx context.Context, s mctypes.State) error {
 	snap := a.Snap()
 
-	mustRestartKubelet, err := snaputil.UpdateKubeletArguments(snap, nil, []string{"--containerd"})
+	removedFlags, err := snaputil.UpdateServiceArguments(snap, "kubelet", nil, []string{"--containerd"})
 	if err != nil {
-		return fmt.Errorf("failed to migrate kubelet arguments: %w", err)
+		return fmt.Errorf("failed to remove deprecated --containerd flag from kubelet args: %w", err)
 	}
 
-	if mustRestartKubelet {
+	isWorker, err := snaputil.IsWorker(snap)
+	if err != nil {
+		return fmt.Errorf("failed to check if node is a worker: %w", err)
+	}
+	var taints []string
+	if !isWorker {
+		config, err := databaseutil.GetClusterConfig(ctx, s)
+		if err != nil {
+			return fmt.Errorf("failed to get cluster config: %w", err)
+		}
+		taints = config.Kubelet.GetControlPlaneTaints()
+	}
+	movedFlags, err := setup.MigrateKubeletArguments(snap, taints)
+	if err != nil {
+		return fmt.Errorf("failed to move kubelet flags to the kubelet configuration: %w", err)
+	}
+	if movedFlags {
+		log.FromContext(ctx).Info("Moved deprecated kubelet flags to the kubelet configuration files")
+	}
+
+	if removedFlags || movedFlags {
 		// This may fail if other controllers try to restart the services at the same time, hence the retry.
 		if err := control.RetryFor(ctx, 5, 5*time.Second, func() error {
 			if err := snap.RestartServices(ctx, []string{"kubelet"}); err != nil {

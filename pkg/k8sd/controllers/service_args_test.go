@@ -10,6 +10,7 @@ import (
 
 	"github.com/canonical/k8sd/pkg/k8sd/controllers"
 	"github.com/canonical/k8sd/pkg/snap/mock"
+	snaputil "github.com/canonical/k8sd/pkg/snap/util"
 	"github.com/canonical/k8sd/pkg/utils"
 	. "github.com/onsi/gomega"
 )
@@ -280,4 +281,91 @@ func TestServiceArgsController(t *testing.T) {
 			g.Fail("controller did not stop after context cancellation")
 		}
 	})
+}
+
+func TestServiceArgsControllerKubeletConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// modify changes the kubelet configuration after kubelet started, if set.
+		modify        func(g Gomega, s *mock.Snap)
+		running       bool
+		expectRestart bool
+	}{
+		{name: "Unchanged", running: true},
+		{
+			name:    "DropInAdded",
+			running: true,
+			modify: func(g Gomega, s *mock.Snap) {
+				dropIn := "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nmaxPods: 250\n"
+				g.Expect(os.WriteFile(filepath.Join(snaputil.KubeletConfigDir(s), "90-user.conf"), []byte(dropIn), 0o600)).To(Succeed())
+			},
+			expectRestart: true,
+		},
+		{
+			name:    "BaseChanged",
+			running: true,
+			modify: func(g Gomega, s *mock.Snap) {
+				_, err := snaputil.WriteKubeletConfig(s, map[string]any{"maxPods": 250})
+				g.Expect(err).ToNot(HaveOccurred())
+			},
+			expectRestart: true,
+		},
+		{
+			name:    "NotRunning",
+			running: false,
+			modify: func(g Gomega, s *mock.Snap) {
+				_, err := snaputil.WriteKubeletConfig(s, map[string]any{"maxPods": 250})
+				g.Expect(err).ToNot(HaveOccurred())
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			s := &mock.Snap{Mock: mock.Mock{ServiceArgumentsDir: t.TempDir()}}
+			g.Expect(os.WriteFile(filepath.Join(s.Mock.ServiceArgumentsDir, "kubelet"), []byte("--foo=\"bar\"\n"), 0o600)).To(Succeed())
+			_, err := snaputil.WriteKubeletConfig(s, map[string]any{})
+			g.Expect(err).ToNot(HaveOccurred())
+
+			// file modification times are not finer than the clock tick
+			time.Sleep(10 * time.Millisecond)
+			started := time.Now()
+			if tc.modify != nil {
+				time.Sleep(10 * time.Millisecond)
+				tc.modify(g, s)
+			}
+
+			triggerCh := make(chan time.Time)
+			ctrl := controllers.NewServiceArgsController(controllers.ServiceArgsControllerOpts{
+				Snap:      s,
+				Services:  []string{"kubelet"},
+				TriggerCh: triggerCh,
+				GetRunningArgs: func(context.Context, string) (map[string]string, error) {
+					return map[string]string{"--foo": "bar"}, nil
+				},
+				GetStartTime: func(context.Context, string) (time.Time, error) {
+					if !tc.running {
+						return time.Time{}, utils.ErrUnitNotRunning
+					}
+					return started, nil
+				},
+			})
+			go ctrl.Run(ctx)
+
+			triggerCh <- time.Now()
+			select {
+			case <-ctrl.ReconciledCh():
+			case <-time.After(channelSendTimeout):
+				g.Fail("timed out waiting for reconciliation")
+			}
+
+			if tc.expectRestart {
+				g.Expect(s.RestartServicesCalledWith).To(ConsistOf(ConsistOf("kubelet")))
+			} else {
+				g.Expect(s.RestartServicesCalledWith).To(BeEmpty())
+			}
+		})
+	}
 }

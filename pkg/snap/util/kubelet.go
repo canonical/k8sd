@@ -4,392 +4,210 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"maps"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/canonical/k8sd/pkg/snap"
 	"github.com/canonical/k8sd/pkg/utils"
-	"gopkg.in/yaml.v3"
+	jsonpatch "gopkg.in/evanphx/json-patch.v4"
+	"sigs.k8s.io/yaml"
 )
 
 const (
-	kubeletConfigFlag       = "--config"
-	kubeletConfigFileName   = "kubelet-config.yaml"
 	kubeletConfigAPIVersion = "kubelet.config.k8s.io/v1beta1"
 	kubeletConfigKind       = "KubeletConfiguration"
+	// kubeletDropInExtension is the extension of the files kubelet loads from --config-dir.
+	kubeletDropInExtension = ".conf"
 )
 
-// kubeletUpdateMu serializes read-modify-write cycles of the kubelet arguments and configuration files.
-var kubeletUpdateMu sync.Mutex
+// kubeletDynamicConfigMu serializes read-modify-write cycles of the dynamic kubelet configuration.
+var kubeletDynamicConfigMu sync.Mutex
 
-// kubeletConfigField maps a deprecated kubelet flag to its KubeletConfiguration field.
-type kubeletConfigField struct {
-	// path is the field location in the KubeletConfiguration.
-	path []string
-	// parse converts the flag value to the KubeletConfiguration field value.
-	parse func(string) (any, error)
-	// format converts the KubeletConfiguration field value to the flag value.
-	format func(any) (string, error)
-}
-
-// kubeletConfigFields are the deprecated kubelet flags that k8sd sets in the KubeletConfiguration file instead.
-var kubeletConfigFields = map[string]kubeletConfigField{
-	"--anonymous-auth":               {path: []string{"authentication", "anonymous", "enabled"}, parse: parseBool, format: formatScalar},
-	"--authentication-token-webhook": {path: []string{"authentication", "webhook", "enabled"}, parse: parseBool, format: formatScalar},
-	"--authorization-mode":           {path: []string{"authorization", "mode"}, parse: parseString, format: formatScalar},
-	"--cgroup-driver":                {path: []string{"cgroupDriver"}, parse: parseString, format: formatScalar},
-	"--client-ca-file":               {path: []string{"authentication", "x509", "clientCAFile"}, parse: parseString, format: formatScalar},
-	"--cluster-dns":                  {path: []string{"clusterDNS"}, parse: parseList, format: formatList},
-	"--cluster-domain":               {path: []string{"clusterDomain"}, parse: parseString, format: formatScalar},
-	"--container-runtime-endpoint":   {path: []string{"containerRuntimeEndpoint"}, parse: parseString, format: formatScalar},
-	"--eviction-hard":                {path: []string{"evictionHard"}, parse: parseEvictionThresholds, format: formatEvictionThresholds},
-	"--fail-swap-on":                 {path: []string{"failSwapOn"}, parse: parseBool, format: formatScalar},
-	"--read-only-port":               {path: []string{"readOnlyPort"}, parse: parseInt, format: formatScalar},
-	"--register-with-taints":         {path: []string{"registerWithTaints"}, parse: parseTaints, format: formatTaints},
-	"--serialize-image-pulls":        {path: []string{"serializeImagePulls"}, parse: parseBool, format: formatScalar},
-	"--tls-cert-file":                {path: []string{"tlsCertFile"}, parse: parseString, format: formatScalar},
-	"--tls-cipher-suites":            {path: []string{"tlsCipherSuites"}, parse: parseList, format: formatList},
-	"--tls-private-key-file":         {path: []string{"tlsPrivateKeyFile"}, parse: parseString, format: formatScalar},
-}
-
-// KubeletConfigFile returns the path of the KubeletConfiguration file managed by k8sd.
+// KubeletConfigFile returns the base KubeletConfiguration file, written by k8sd and passed to kubelet with --config.
 func KubeletConfigFile(s snap.Snap) string {
-	return filepath.Join(s.ServiceArgumentsDir(), kubeletConfigFileName)
+	return filepath.Join(s.ServiceArgumentsDir(), "kubelet-config.yaml")
 }
 
-// UpdateKubeletArguments updates the kubelet arguments like UpdateServiceArguments.
-// Deprecated kubelet flags are written to the KubeletConfiguration file managed by k8sd, which kubelet
-// loads with --config. Deprecated flags already present in the arguments file are moved there too.
-// If --config points to a file not managed by k8sd, all arguments stay in the arguments file,
-// so that the command-line arguments keep overriding the user configuration file.
-// Returns whether the arguments or the configuration changed, i.e. whether kubelet must be restarted.
-// UpdateKubeletArguments is a no-op if updateMap and deleteList are empty.
-func UpdateKubeletArguments(s snap.Snap, updateMap map[string]string, deleteList []string) (bool, error) {
-	if len(updateMap) == 0 && len(deleteList) == 0 {
+// KubeletConfigDir returns the kubelet drop-in configuration directory, passed to kubelet with --config-dir.
+// Drop-ins override the base configuration in lexical order; command-line flags override both.
+func KubeletConfigDir(s snap.Snap) string {
+	return filepath.Join(s.ServiceArgumentsDir(), "kubelet-config.d")
+}
+
+// kubeletDynamicConfigFile is the drop-in holding the kubelet settings that k8sd updates while the node runs.
+func kubeletDynamicConfigFile(s snap.Snap) string {
+	return filepath.Join(KubeletConfigDir(s), "10-k8sd-dynamic.conf")
+}
+
+// WriteKubeletConfig writes the base KubeletConfiguration file and creates the drop-in directory.
+// Returns whether the file changed.
+func WriteKubeletConfig(s snap.Snap, config map[string]any) (bool, error) {
+	if err := ensureKubeletConfigDir(s); err != nil {
+		return false, err
+	}
+	return writeKubeletConfigFile(KubeletConfigFile(s), config)
+}
+
+// ensureKubeletConfigDir creates the kubelet drop-in directory in the existing service arguments directory.
+// kubelet fails to start if the directory passed with --config-dir does not exist.
+func ensureKubeletConfigDir(s snap.Snap) error {
+	if err := os.Mkdir(KubeletConfigDir(s), 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("failed to create kubelet configuration directory: %w", err)
+	}
+	return nil
+}
+
+// UpdateKubeletDynamicConfig updates the cluster DNS and domain in the dynamic kubelet configuration drop-in.
+// A nil value leaves the setting unchanged, an empty value removes it.
+// Returns whether the drop-in changed. UpdateKubeletDynamicConfig is a no-op if both values are nil.
+func UpdateKubeletDynamicConfig(s snap.Snap, clusterDNS *string, clusterDomain *string) (bool, error) {
+	if clusterDNS == nil && clusterDomain == nil {
 		return false, nil
 	}
 
-	kubeletUpdateMu.Lock()
-	defer kubeletUpdateMu.Unlock()
+	kubeletDynamicConfigMu.Lock()
+	defer kubeletDynamicConfigMu.Unlock()
 
-	currentArgs, err := utils.ParseArgumentFile(argumentsFileForService(s, "kubelet"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("failed to read kubelet arguments: %w", err)
+	if err := ensureKubeletConfigDir(s); err != nil {
+		return false, err
 	}
 
-	configFile := KubeletConfigFile(s)
-	configPath, hasConfig := currentArgs[kubeletConfigFlag]
-	if v, ok := updateMap[kubeletConfigFlag]; ok {
-		configPath, hasConfig = v, true
-	} else if slices.Contains(deleteList, kubeletConfigFlag) {
-		hasConfig = false
-	}
-	if hasConfig && configPath != configFile {
-		return UpdateServiceArguments(s, "kubelet", updateMap, deleteList)
+	file := kubeletDynamicConfigFile(s)
+	config, err := readKubeletConfigFile(file)
+	if err != nil {
+		return false, err
 	}
 
-	// Move deprecated flags from the arguments file to the configuration file, unless explicitly updated or deleted.
-	configUpdates := make(map[string]string)
-	for flag := range kubeletConfigFields {
-		if v, ok := currentArgs[flag]; ok && !slices.Contains(deleteList, flag) {
-			configUpdates[flag] = v
+	if clusterDNS != nil {
+		var servers []any
+		for server := range strings.SplitSeq(*clusterDNS, ",") {
+			if server = strings.TrimSpace(server); server != "" {
+				servers = append(servers, server)
+			}
 		}
-	}
-
-	argsUpdates := map[string]string{kubeletConfigFlag: configFile}
-	for flag, v := range updateMap {
-		if _, ok := kubeletConfigFields[flag]; ok {
-			configUpdates[flag] = v
+		if len(servers) > 0 {
+			config["clusterDNS"] = servers
 		} else {
-			argsUpdates[flag] = v
+			delete(config, "clusterDNS")
+		}
+	}
+	if clusterDomain != nil {
+		if *clusterDomain != "" {
+			config["clusterDomain"] = *clusterDomain
+		} else {
+			delete(config, "clusterDomain")
 		}
 	}
 
-	var configDeletes, argsDeletes []string
-	for _, flag := range deleteList {
-		if _, ok := kubeletConfigFields[flag]; ok {
-			configDeletes = append(configDeletes, flag)
-		}
-		if flag != kubeletConfigFlag {
-			argsDeletes = append(argsDeletes, flag)
-		}
-	}
-	for flag := range configUpdates {
-		if _, ok := currentArgs[flag]; ok {
-			argsDeletes = append(argsDeletes, flag)
-		}
-	}
-
-	configChanged, err := updateKubeletConfig(configFile, configUpdates, configDeletes)
-	if err != nil {
-		return false, err
-	}
-	argsChanged, err := UpdateServiceArguments(s, "kubelet", argsUpdates, argsDeletes)
-	if err != nil {
-		return false, err
-	}
-	return configChanged || argsChanged, nil
+	return writeKubeletConfigFile(file, config)
 }
 
-// GetKubeletArgument returns the value of a kubelet argument.
-// The value from the arguments file takes precedence, like kubelet does for command-line flags.
-// Deprecated flags absent from the arguments file are read from the KubeletConfiguration file managed by k8sd.
-// An empty string is returned if the argument is not set.
-func GetKubeletArgument(s snap.Snap, argument string) (string, error) {
-	args, err := utils.ParseArgumentFile(argumentsFileForService(s, "kubelet"))
+// KubeletConfig returns the KubeletConfiguration that kubelet loads from the files: the base configuration
+// with the drop-ins applied in lexical order, the way kubelet merges them. It does not include command-line flags.
+func KubeletConfig(s snap.Snap) (map[string]any, error) {
+	merged, err := os.ReadFile(KubeletConfigFile(s))
 	if err != nil {
-		return "", fmt.Errorf("failed to read kubelet arguments: %w", err)
+		return nil, fmt.Errorf("failed to read kubelet configuration: %w", err)
 	}
-	if v, ok := args[argument]; ok {
-		return v, nil
+	if merged, err = yaml.YAMLToJSON(merged); err != nil {
+		return nil, fmt.Errorf("failed to parse kubelet configuration: %w", err)
 	}
 
-	field, ok := kubeletConfigFields[argument]
-	if !ok || args[kubeletConfigFlag] != KubeletConfigFile(s) {
-		return "", nil
-	}
-
-	config, err := readKubeletConfig(KubeletConfigFile(s))
-	if err != nil {
-		return "", err
-	}
-	v, ok := getField(config, field.path)
-	if !ok {
-		return "", nil
-	}
-	formatted, err := field.format(v)
-	if err != nil {
-		return "", fmt.Errorf("invalid %s in kubelet configuration: %w", strings.Join(field.path, "."), err)
-	}
-	return formatted, nil
-}
-
-// updateKubeletConfig applies the deprecated kubelet flags to the KubeletConfiguration file.
-// An empty value or a deleted flag removes the field, so that kubelet uses its default.
-func updateKubeletConfig(configFile string, updateMap map[string]string, deleteList []string) (bool, error) {
-	config, err := readKubeletConfig(configFile)
-	if err != nil {
-		return false, err
-	}
-	before, err := marshalKubeletConfig(config)
-	if err != nil {
-		return false, err
-	}
-
-	for _, flag := range deleteList {
-		deleteField(config, kubeletConfigFields[flag].path)
-	}
-	// sort flags so that errors are deterministic
-	for _, flag := range slices.Sorted(maps.Keys(updateMap)) {
-		field := kubeletConfigFields[flag]
-		if updateMap[flag] == "" {
-			deleteField(config, field.path)
-			continue
-		}
-		v, err := field.parse(updateMap[flag])
+	if err := filepath.WalkDir(KubeletConfigDir(s), func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return false, fmt.Errorf("invalid value %q for kubelet argument %s: %w", updateMap[flag], flag, err)
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
 		}
-		setField(config, field.path, v)
+		if d.IsDir() || filepath.Ext(path) != kubeletDropInExtension {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		patch, err := yaml.YAMLToJSON(b)
+		if err != nil {
+			return fmt.Errorf("failed to parse %s: %w", path, err)
+		}
+		if merged, err = jsonpatch.MergePatch(merged, patch); err != nil {
+			return fmt.Errorf("failed to merge %s: %w", path, err)
+		}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("failed to read kubelet configuration drop-ins: %w", err)
 	}
-	config["apiVersion"] = kubeletConfigAPIVersion
-	config["kind"] = kubeletConfigKind
 
-	after, err := marshalKubeletConfig(config)
-	if err != nil {
-		return false, err
+	config := map[string]any{}
+	if err := yaml.Unmarshal(merged, &config); err != nil {
+		return nil, fmt.Errorf("failed to parse merged kubelet configuration: %w", err)
 	}
-	if bytes.Equal(before, after) {
-		return false, nil
-	}
-	if err := utils.WriteFile(configFile, after, 0o600); err != nil {
-		return false, fmt.Errorf("failed to write kubelet configuration: %w", err)
-	}
-	return true, nil
+	return config, nil
 }
 
-// readKubeletConfig reads the KubeletConfiguration file. A missing file yields an empty configuration.
-func readKubeletConfig(configFile string) (map[string]any, error) {
-	b, err := os.ReadFile(configFile)
+// KubeletConfigFiles returns the existing kubelet configuration files and the drop-in directory.
+// A change to any of them is applied by restarting kubelet.
+func KubeletConfigFiles(s snap.Snap) ([]string, error) {
+	var files []string
+	if _, err := os.Stat(KubeletConfigFile(s)); err == nil {
+		files = append(files, KubeletConfigFile(s))
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("failed to stat kubelet configuration: %w", err)
+	}
+	if err := filepath.WalkDir(KubeletConfigDir(s), func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		files = append(files, path)
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("failed to list kubelet configuration drop-ins: %w", err)
+	}
+	return files, nil
+}
+
+// readKubeletConfigFile reads a KubeletConfiguration file. A missing file yields an empty configuration.
+func readKubeletConfigFile(file string) (map[string]any, error) {
+	b, err := os.ReadFile(file)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return map[string]any{}, nil
 		}
 		return nil, fmt.Errorf("failed to read kubelet configuration: %w", err)
 	}
 	config := map[string]any{}
 	if err := yaml.Unmarshal(b, &config); err != nil {
-		return nil, fmt.Errorf("failed to parse kubelet configuration %s: %w", configFile, err)
+		return nil, fmt.Errorf("failed to parse kubelet configuration %s: %w", file, err)
+	}
+	if config == nil {
+		config = map[string]any{}
 	}
 	return config, nil
 }
 
-func marshalKubeletConfig(config map[string]any) ([]byte, error) {
-	var b bytes.Buffer
-	enc := yaml.NewEncoder(&b)
-	enc.SetIndent(2)
-	if err := enc.Encode(config); err != nil {
-		return nil, fmt.Errorf("failed to marshal kubelet configuration: %w", err)
+// writeKubeletConfigFile writes a KubeletConfiguration file if its content changed.
+func writeKubeletConfigFile(file string, config map[string]any) (bool, error) {
+	config["apiVersion"] = kubeletConfigAPIVersion
+	config["kind"] = kubeletConfigKind
+	b, err := yaml.Marshal(config)
+	if err != nil {
+		return false, fmt.Errorf("failed to marshal kubelet configuration: %w", err)
 	}
-	if err := enc.Close(); err != nil {
-		return nil, fmt.Errorf("failed to marshal kubelet configuration: %w", err)
-	}
-	return b.Bytes(), nil
-}
 
-func getField(config map[string]any, path []string) (any, bool) {
-	for _, key := range path[:len(path)-1] {
-		next, ok := config[key].(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		config = next
+	if old, err := os.ReadFile(file); err == nil && bytes.Equal(old, b) {
+		return false, nil
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("failed to read kubelet configuration: %w", err)
 	}
-	v, ok := config[path[len(path)-1]]
-	return v, ok
-}
-
-func setField(config map[string]any, path []string, value any) {
-	for _, key := range path[:len(path)-1] {
-		next, ok := config[key].(map[string]any)
-		if !ok {
-			next = map[string]any{}
-			config[key] = next
-		}
-		config = next
+	if err := utils.WriteFile(file, b, 0o600); err != nil {
+		return false, fmt.Errorf("failed to write kubelet configuration: %w", err)
 	}
-	config[path[len(path)-1]] = value
-}
-
-func deleteField(config map[string]any, path []string) {
-	parents := []map[string]any{config}
-	for _, key := range path[:len(path)-1] {
-		next, ok := config[key].(map[string]any)
-		if !ok {
-			return
-		}
-		config = next
-		parents = append(parents, config)
-	}
-	delete(config, path[len(path)-1])
-
-	// remove parents left empty, e.g. authentication.anonymous
-	for i := len(parents) - 1; i > 0 && len(parents[i]) == 0; i-- {
-		delete(parents[i-1], path[i-1])
-	}
-}
-
-func parseString(v string) (any, error) { return v, nil }
-
-func parseBool(v string) (any, error) { return strconv.ParseBool(v) }
-
-func parseInt(v string) (any, error) { return strconv.Atoi(v) }
-
-func formatScalar(v any) (string, error) {
-	switch v.(type) {
-	case string, bool, int:
-		return fmt.Sprint(v), nil
-	}
-	return "", fmt.Errorf("unexpected type %T", v)
-}
-
-// parseList parses a comma-separated list, e.g. "10.152.183.10,fd98::10".
-func parseList(v string) (any, error) {
-	var list []any
-	for item := range strings.SplitSeq(v, ",") {
-		if item = strings.TrimSpace(item); item != "" {
-			list = append(list, item)
-		}
-	}
-	return list, nil
-}
-
-func formatList(v any) (string, error) {
-	list, ok := v.([]any)
-	if !ok {
-		return "", fmt.Errorf("unexpected type %T", v)
-	}
-	items := make([]string, 0, len(list))
-	for _, item := range list {
-		s, ok := item.(string)
-		if !ok {
-			return "", fmt.Errorf("unexpected list item type %T", item)
-		}
-		items = append(items, s)
-	}
-	return strings.Join(items, ","), nil
-}
-
-// parseEvictionThresholds parses eviction thresholds, e.g. "memory.available<100Mi,nodefs.available<1Gi".
-func parseEvictionThresholds(v string) (any, error) {
-	thresholds := map[string]any{}
-	for item := range strings.SplitSeq(v, ",") {
-		if item = strings.TrimSpace(item); item == "" {
-			continue
-		}
-		signal, quantity, ok := strings.Cut(item, "<")
-		if !ok || signal == "" || quantity == "" {
-			return nil, fmt.Errorf("eviction threshold %q must be in the format signal<quantity", item)
-		}
-		thresholds[signal] = quantity
-	}
-	return thresholds, nil
-}
-
-func formatEvictionThresholds(v any) (string, error) {
-	thresholds, ok := v.(map[string]any)
-	if !ok {
-		return "", fmt.Errorf("unexpected type %T", v)
-	}
-	items := make([]string, 0, len(thresholds))
-	for _, signal := range slices.Sorted(maps.Keys(thresholds)) {
-		items = append(items, fmt.Sprintf("%s<%v", signal, thresholds[signal]))
-	}
-	return strings.Join(items, ","), nil
-}
-
-// parseTaints parses node taints, e.g. "key1=value1:NoSchedule,key2:NoExecute".
-func parseTaints(v string) (any, error) {
-	var taints []any
-	for item := range strings.SplitSeq(v, ",") {
-		if item = strings.TrimSpace(item); item == "" {
-			continue
-		}
-		keyValue, effect, ok := strings.Cut(item, ":")
-		if !ok || effect == "" {
-			return nil, fmt.Errorf("taint %q must be in the format key=value:effect or key:effect", item)
-		}
-		key, value, _ := strings.Cut(keyValue, "=")
-		if key == "" {
-			return nil, fmt.Errorf("taint %q has an empty key", item)
-		}
-		taint := map[string]any{"key": key, "effect": effect}
-		if value != "" {
-			taint["value"] = value
-		}
-		taints = append(taints, taint)
-	}
-	return taints, nil
-}
-
-func formatTaints(v any) (string, error) {
-	list, ok := v.([]any)
-	if !ok {
-		return "", fmt.Errorf("unexpected type %T", v)
-	}
-	items := make([]string, 0, len(list))
-	for _, item := range list {
-		taint, ok := item.(map[string]any)
-		if !ok {
-			return "", fmt.Errorf("unexpected taint type %T", item)
-		}
-		value, _ := taint["value"].(string)
-		items = append(items, fmt.Sprintf("%v=%s:%v", taint["key"], value, taint["effect"]))
-	}
-	return strings.Join(items, ","), nil
+	return true, nil
 }
