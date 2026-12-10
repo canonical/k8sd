@@ -70,11 +70,14 @@ func newMemoryHelmClient(t *testing.T, baseDir string) (Client, *storage.Storage
 	mem := driver.NewMemory()
 	mem.SetNamespace("kube-system")
 	store := storage.Init(mem)
+	return newHelmClientWithStore(baseDir, store, 10), store
+}
 
-	client := NewClientWithActionConfig(
+func newHelmClientWithStore(baseDir string, store *storage.Storage, maxHistory int) Client {
+	return NewClientWithActionConfig(
 		baseDir,
 		time.Minute,
-		10,
+		maxHistory,
 		func(_ context.Context, _ string) (*action.Configuration, error) {
 			cfg := action.NewConfiguration(
 				action.ConfigurationSetLogger(slog.NewTextHandler(io.Discard, nil)),
@@ -87,7 +90,6 @@ func newMemoryHelmClient(t *testing.T, baseDir string) (Client, *storage.Storage
 			return cfg, nil
 		},
 	)
-	return client, store
 }
 
 func mustLastRelease(t *testing.T, store *storage.Storage, name string) *releasev1.Release {
@@ -154,6 +156,34 @@ func TestApply_NilValuesIdempotent(t *testing.T) {
 
 	rel := mustLastRelease(t, store, chart.Name)
 	g.Expect(rel.Version).To(Equal(1))
+}
+
+func TestApply_UnchangedReleasePrunesHistoryBeyondMax(t *testing.T) {
+	g := NewWithT(t)
+	baseDir := t.TempDir()
+	chart := writeTestChart(t, baseDir, "charts/history", "0.1.0")
+	c, store := newMemoryHelmClient(t, baseDir)
+	unbounded := newHelmClientWithStore(baseDir, store, 0)
+
+	for i := range 15 {
+		_, err := unbounded.Apply(t.Context(), chart, StatePresent, map[string]any{"revision": i})
+		g.Expect(err).NotTo(HaveOccurred())
+	}
+
+	changed, err := c.Apply(t.Context(), chart, StatePresent, map[string]any{"revision": 14})
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(changed).To(BeFalse())
+
+	history, err := store.History(chart.Name)
+	g.Expect(err).NotTo(HaveOccurred())
+	versions := make([]int, 0, len(history))
+	for _, rel := range history {
+		relV1, ok := rel.(*releasev1.Release)
+		g.Expect(ok).To(BeTrue())
+		versions = append(versions, relV1.Version)
+	}
+	g.Expect(versions).To(ConsistOf(6, 7, 8, 9, 10, 11, 12, 13, 14, 15))
+	g.Expect(mustLastRelease(t, store, chart.Name).Info.Status).To(Equal(releasecommon.StatusDeployed))
 }
 
 func TestApply_RetainKeysPreservesSharedSubsectionsAndDropsRemovedKeys(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/canonical/k8sd/pkg/log"
@@ -16,6 +17,7 @@ import (
 	"helm.sh/helm/v4/pkg/chart/loader"
 	chartv2 "helm.sh/helm/v4/pkg/chart/v2"
 	"helm.sh/helm/v4/pkg/kube"
+	"helm.sh/helm/v4/pkg/release"
 	releasecommon "helm.sh/helm/v4/pkg/release/common"
 	releasev1 "helm.sh/helm/v4/pkg/release/v1"
 	"helm.sh/helm/v4/pkg/storage/driver"
@@ -211,6 +213,11 @@ func (h *client) Apply(ctx context.Context, c InstallableChart, desired State, v
 		case sameValues && sameVersions:
 			if relObj != nil && relObj.Info != nil && (relObj.Info.Status == releasecommon.StatusDeployed || relObj.Info.Status == releasecommon.StatusSuperseded) {
 				log.Info("no changes detected, skipping upgrade", "status", relObj.Info.Status)
+				if pruned, err := h.pruneHistory(cfg, relObj); err != nil {
+					log.Error(err, "failed to prune release history", "revisions", pruned)
+				} else if pruned > 0 {
+					log.Info("pruned release history", "revisions", pruned)
+				}
 				return false, nil
 			}
 			var status releasecommon.Status
@@ -256,6 +263,41 @@ func (h *client) Apply(ctx context.Context, c InstallableChart, desired State, v
 		// this never happens
 		return false, nil
 	}
+}
+
+// pruneHistory deletes the oldest revisions of a release until at most maxHistory remain.
+// Helm only prunes when it writes a revision, so this trims history left by older k8sd versions.
+func (h *client) pruneHistory(cfg *action.Configuration, latest *releasev1.Release) (int, error) {
+	if h.maxHistory <= 0 || latest.Version <= h.maxHistory {
+		return 0, nil
+	}
+
+	history, err := cfg.Releases.History(latest.Name)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get history of release %s: %w", latest.Name, err)
+	}
+	if len(history) <= h.maxHistory {
+		return 0, nil
+	}
+
+	versions := make([]int, 0, len(history))
+	for _, rel := range history {
+		acc, err := release.NewAccessor(rel)
+		if err != nil {
+			return 0, fmt.Errorf("failed to access revision of release %s: %w", latest.Name, err)
+		}
+		versions = append(versions, acc.Version())
+	}
+	slices.Sort(versions)
+
+	excess := versions[:len(versions)-h.maxHistory]
+	var errs []error
+	for _, version := range excess {
+		if _, err := cfg.Releases.Delete(latest.Name, version); err != nil {
+			errs = append(errs, fmt.Errorf("failed to delete revision %d of release %s: %w", version, latest.Name, err))
+		}
+	}
+	return len(excess) - len(errs), errors.Join(errs...)
 }
 
 func jsonEqual(v1 any, v2 any) bool {
