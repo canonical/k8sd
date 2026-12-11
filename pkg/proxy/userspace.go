@@ -205,14 +205,20 @@ func (tp *tcpproxy) serve(in net.Conn) {
 	}
 
 	go func() {
-		io.Copy(in, out)
+		copyConn(in, out)
 		in.Close()
 		out.Close()
 	}()
 
-	io.Copy(out, in)
+	copyConn(out, in)
 	out.Close()
 	in.Close()
+}
+
+// copyConn copies through a userspace buffer. io.Copy between TCP conns splices through a
+// 1 MiB pipe per direction, which exhausts root's pipe quota (fs.pipe-user-pages-soft).
+func copyConn(dst io.Writer, src io.Reader) {
+	io.Copy(struct{ io.Writer }{dst}, struct{ io.Reader }{src})
 }
 
 func (tp *tcpproxy) runMonitor() {
