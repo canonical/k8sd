@@ -1,6 +1,9 @@
 package helm
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Client handles the lifecycle of charts (manifests + config) on the cluster.
 type Client interface {
@@ -10,4 +13,12 @@ type Client interface {
 	// When state is StateDeleted, Apply will ensure that the chart is removed. If the chart is not installed, this is a no-op. Apply returns true if the chart was previously installed.
 	// Apply returns an error in case of failure.
 	Apply(ctx context.Context, f InstallableChart, desired State, values map[string]any) (bool, error)
+
+	// GetDeployedConfig returns the configuration of the currently deployed release of the specified chart.
+	// If no release is deployed, it returns (nil, false, nil).
+	GetDeployedConfig(ctx context.Context, c InstallableChart) (map[string]any, bool, error)
+
+	// GetLastDeployed returns the last deployment timestamp of the currently deployed release.
+	// If no release is deployed, it returns (time.Time{}, false, nil).
+	GetLastDeployed(ctx context.Context, c InstallableChart) (time.Time, bool, error)
 }
