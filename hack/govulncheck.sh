@@ -5,9 +5,14 @@ IGNORE_FILE="${1:-.govulncheckignore}"
 tmpfile=$(mktemp)
 trap 'rm -f "$tmpfile"' EXIT
 
-govulncheck -format json ./... > "$tmpfile"
+# Exit code 3 only indicates findings exist before ignore-list filtering.
+rc=0
+govulncheck -format json ./... > "$tmpfile" || rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+  exit "$rc"
+fi
 
-# Print standard verbose report; exit code 3 only indicates findings exist before filtering.
+# Print standard verbose report; allow exit code 3 for the same reason.
 rc=0
 govulncheck -mode convert -show verbose < "$tmpfile" || rc=$?
 if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
