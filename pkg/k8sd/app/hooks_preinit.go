@@ -13,6 +13,11 @@ import (
 
 // onPreInit is called before we bootstrap or join a node.
 func (a *App) onPreInit(ctx context.Context, s mctypes.State, bootstrap bool, initConfig map[string]string) error {
+	// Discard any post-refresh lock left by a snap refresh before bootstrap or join.
+	if err := a.clearPostRefreshLock(); err != nil {
+		return err
+	}
+
 	if bootstrap {
 		return nil
 	}

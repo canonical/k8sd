@@ -175,6 +175,9 @@ func (a *App) ensureRunningServices(ctx context.Context, s mctypes.State) error 
 		return fmt.Errorf("failed to check the current node status: %w", err)
 	} else if !initialized {
 		log.Info("Node is not initialized, skipping service start")
+		if err := a.clearPostRefreshLock(); err != nil {
+			return err
+		}
 		return nil
 	}
 
