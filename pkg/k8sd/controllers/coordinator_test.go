@@ -30,7 +30,6 @@ type fakeManager struct {
 	cache     cache.Cache
 	logger    logr.Logger
 	ctrlOpts  ctrlconfig.Controller
-	baseCtx   context.Context
 	runnables []manager.Runnable
 	startFn   func(context.Context) error
 }
@@ -83,7 +82,7 @@ func TestCoordinatorRestartsAfterLeaderElectionLoss(t *testing.T) {
 	defer cancel()
 
 	var attempts atomic.Int32
-	var firstBaseCtx context.Context
+	firstBaseDone := make(chan (<-chan struct{}), 1)
 	restarted := make(chan struct{})
 
 	c := NewCoordinator(
@@ -96,7 +95,7 @@ func TestCoordinatorRestartsAfterLeaderElectionLoss(t *testing.T) {
 	c.retryDelay = 10 * time.Millisecond
 	c.newManager = func(_ *rest.Config, opts manager.Options) (manager.Manager, error) {
 		attempt := attempts.Add(1)
-		baseCtx := opts.BaseContext()
+		baseDone := opts.BaseContext().Done()
 		fakeClient := ctrlfake.NewClientBuilder().WithScheme(opts.Scheme).Build()
 		return &fakeManager{
 			scheme:   opts.Scheme,
@@ -104,10 +103,9 @@ func TestCoordinatorRestartsAfterLeaderElectionLoss(t *testing.T) {
 			cache:    &noopCache{},
 			logger:   opts.Logger,
 			ctrlOpts: opts.Controller,
-			baseCtx:  baseCtx,
 			startFn: func(runCtx context.Context) error {
 				if attempt == 1 {
-					firstBaseCtx = baseCtx
+					firstBaseDone <- baseDone
 					return errors.New("leader election lost")
 				}
 				close(restarted)
@@ -126,7 +124,7 @@ func TestCoordinatorRestartsAfterLeaderElectionLoss(t *testing.T) {
 
 	g.Eventually(restarted, 2*time.Second).Should(BeClosed())
 	g.Expect(attempts.Load()).To(Equal(int32(2)))
-	g.Expect(firstBaseCtx.Err()).To(MatchError(context.Canceled))
+	g.Expect(<-firstBaseDone).To(BeClosed())
 
 	cancel()
 	g.Eventually(errCh, 2*time.Second).Should(Receive(BeNil()))
