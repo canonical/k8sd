@@ -15,11 +15,16 @@ import (
 	"github.com/canonical/k8sd/pkg/snap"
 	snaputil "github.com/canonical/k8sd/pkg/snap/util"
 	"github.com/canonical/k8sd/pkg/utils"
+	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
+
+const defaultCoordinatorRetryDelay = 5 * time.Second
 
 // Coordinator is responsible for managing the lifecycle of controllers.
 type Coordinator struct {
@@ -29,6 +34,9 @@ type Coordinator struct {
 	upgradeControllerOptions       UpgradeControllerOptions
 	csrSigningControllerOptions    CSRSigningControllerOptions
 	dnsRebalancerControllerOptions DNSRebalancerControllerOptions
+
+	newManager func(*rest.Config, manager.Options) (manager.Manager, error)
+	retryDelay time.Duration
 }
 
 type UpgradeControllerOptions struct {
@@ -90,25 +98,67 @@ func (c *Coordinator) Run(
 		return fmt.Errorf("failed to wait for Microcluster to be ready: %w", ctx.Err())
 	}
 
-	config, err := c.getRESTConfig(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get Kubernetes REST config: %w", err)
-	}
-
 	scheme, err := kubernetes.NewScheme()
 	if err != nil {
 		return fmt.Errorf("failed to create scheme: %w", err)
 	}
 
-	mgr, err := manager.New(config, manager.Options{
+	retryDelay := c.retryDelay
+	if retryDelay <= 0 {
+		retryDelay = defaultCoordinatorRetryDelay
+	}
+
+	for {
+		err := c.runManager(ctx, logger, scheme, getClusterConfig)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			logger.Error(err, "Controller coordinator manager stopped, restarting")
+		} else {
+			logger.Info("Controller coordinator manager exited unexpectedly, restarting")
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(retryDelay):
+		}
+	}
+}
+
+func (c *Coordinator) runManager(
+	ctx context.Context,
+	logger logr.Logger,
+	scheme *runtime.Scheme,
+	getClusterConfig func(context.Context) (types.ClusterConfig, error),
+) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	config, err := c.getRESTConfig(runCtx)
+	if err != nil {
+		return fmt.Errorf("failed to get Kubernetes REST config: %w", err)
+	}
+
+	newManager := c.newManager
+	if newManager == nil {
+		newManager = manager.New
+	}
+
+	mgr, err := newManager(config, manager.Options{
 		Scheme:                  scheme,
 		Logger:                  logger,
 		LeaderElection:          true,
 		LeaderElectionID:        "oy6981cu.controller-coordinator",
 		LeaderElectionNamespace: "kube-system",
-		BaseContext:             func() context.Context { return ctx },
+		BaseContext:             func() context.Context { return runCtx },
 		Cache: cache.Options{
 			SyncPeriod: utils.Pointer(10 * time.Minute),
+		},
+		// Recreating the manager on retry re-registers the same controller names.
+		Controller: ctrlconfig.Controller{
+			SkipNameValidation: utils.Pointer(true),
 		},
 		Metrics: server.Options{
 			BindAddress: "0",
@@ -118,11 +168,11 @@ func (c *Coordinator) Run(
 		return fmt.Errorf("failed to create manager: %w", err)
 	}
 
-	if err := c.setupControllers(ctx, getClusterConfig, mgr); err != nil {
+	if err := c.setupControllers(runCtx, getClusterConfig, mgr); err != nil {
 		return fmt.Errorf("failed to setup controllers: %w", err)
 	}
 
-	if err := mgr.Start(ctx); err != nil {
+	if err := mgr.Start(runCtx); err != nil {
 		return fmt.Errorf("failed to start manager: %w", err)
 	}
 
