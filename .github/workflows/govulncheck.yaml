@@ -1,0 +1,56 @@
+name: Go Vulnerability Check
+
+on:
+  push:
+    branches:
+      - main
+      - "release-[0-9]*.[0-9]*"
+  pull_request:
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "**/*.go"
+      - ".github/workflows/govulncheck.yaml"
+  schedule:
+    - cron: "0 7 * * 1" # Every Monday at 07:00 UTC
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  govulncheck:
+    name: Run govulncheck
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read # Needed to check out repository code
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install dqlite headers
+        # go-dqlite/v3 requires dqlite.h via CGO during package loading.
+        run: |
+          sudo add-apt-repository -y ppa:dqlite/dev
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdqlite1.17-dev
+
+      - name: Download Go modules
+        run: go mod download
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      - name: Run govulncheck
+        run: govulncheck -show verbose ./...
