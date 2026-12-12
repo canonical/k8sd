@@ -1,6 +1,6 @@
 # Verified false positives in Go's vuln DB where canonical/lxd's non-semver tags omit fixed bounds.
-# All four are LXD daemon advisories patched before k8sd's 2026-12-09 lxd pin.
-GO-2025-3999 # GHSA-3g72-chj4-2228 / CVE-2025-54289, patched in 0.0.0-20250827065555-0494f5d47e41
-GO-2025-4003 # GHSA-p8hw-rfjg-689h / CVE-2025-54286, patched in 0.0.0-20250827065555-0494f5d47e41
-GO-2025-4121 # GHSA-3g2j-vm47-x4mj, patched in 0.0.0-20251110144034-698854d0164f
-GO-2026-5306 # GHSA-c3h3-89qf-jqm5 / CVE-2026-34179, affects <= 0.0.0-20260226085519-736f34afb267
+# Format: <GO-ID> <module> <min-patched-pseudoversion>
+GO-2025-3999 github.com/canonical/lxd v0.0.0-20250827065555-0494f5d47e41 # GHSA-3g72-chj4-2228 / CVE-2025-54289
+GO-2025-4003 github.com/canonical/lxd v0.0.0-20250827065555-0494f5d47e41 # GHSA-p8hw-rfjg-689h / CVE-2025-54286
+GO-2025-4121 github.com/canonical/lxd v0.0.0-20251110144034-698854d0164f # GHSA-3g2j-vm47-x4mj
+GO-2026-5306 github.com/canonical/lxd v0.0.0-20260226085520-000000000000 # GHSA-c3h3-89qf-jqm5 / CVE-2026-34179 (affects <= 20260226085519)

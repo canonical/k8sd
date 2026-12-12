@@ -19,46 +19,69 @@ if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
   exit "$rc"
 fi
 
-ignored_json='[]'
+rules_json='[]'
 if [ -f "$IGNORE_FILE" ]; then
-  ignored_lines=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$IGNORE_FILE" | sed '/^$/d')
-  if [ -n "$ignored_lines" ]; then
-    while IFS= read -r entry; do
-      if [[ ! "$entry" =~ ^GO-[0-9]{4}-[0-9]+$ ]]; then
-        echo "Invalid entry in ${IGNORE_FILE}: ${entry}" >&2
+  rules_lines=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$IGNORE_FILE" | sed '/^$/d')
+  if [ -n "$rules_lines" ]; then
+    rules_ndjson=""
+    while IFS= read -r line; do
+      read -r id mod min_ver extra <<< "$line"
+      if [ -n "${extra:-}" ] \
+        || [[ ! "$id" =~ ^GO-[0-9]{4}-[0-9]+$ ]] \
+        || [ -z "${mod:-}" ] \
+        || [[ ! "${min_ver:-}" =~ ^v0\.0\.0-[0-9]{14}-[0-9a-f]{12}$ ]]; then
+        echo "Invalid entry in ${IGNORE_FILE}: ${line}" >&2
         exit 2
       fi
-    done <<< "$ignored_lines"
-    ignored_json=$(jq -R -s 'split("\n") | map(select(length > 0))' <<< "$ignored_lines")
+      rules_ndjson+=$(jq -cn --arg id "$id" --arg module "$mod" --arg min_version "$min_ver" \
+        '{id: $id, module: $module, min_version: $min_version}')$'\n'
+    done <<< "$rules_lines"
+    rules_json=$(jq -s '.' <<< "$rules_ndjson")
   fi
 fi
 
-# Match govulncheck's default exit-3 semantics: reachable symbol-level findings only.
-reachable_json=$(jq -s '
+# Evaluate reachable symbol-level findings; ignore entries only apply when the scanned module
+# pseudo-version is at or after the rule's patched pseudo-version.
+eval_json=$(jq -s --argjson rules "$rules_json" '
+  def pseudo_ts:
+    if test("^v0\\.0\\.0-[0-9]{14}-[0-9a-f]{12}$") then split("-")[1] else null end;
+
+  def rule_matches($f):
+    .id == $f.osv
+    and .module == $f.module
+    and (($f.version | pseudo_ts) as $fts | (.min_version | pseudo_ts) as $rts |
+      ($fts != null and $rts != null and (($fts > $rts) or ($fts == $rts and $f.version == .min_version))));
+
+  ( [ .[] | select(.SBOM != null) | .SBOM.modules[]? | {(.path): .version} ] | add // {} ) as $sbom |
+
   [ .[]
     | select(.finding != null)
     | .finding
     | select(((.trace // []) | length) > 0 and (((.trace[0].function // "") | length) > 0))
-    | .osv
-  ] | unique
+    | (.trace[0].module // "") as $mod
+    | {
+        osv: .osv,
+        module: $mod,
+        version: (if ((.trace[0].version // "") | length) > 0 then .trace[0].version else ($sbom[$mod] // "") end)
+      }
+  ]
+  | unique
+  | {
+      ignored: [ .[] | select(. as $f | any($rules[]; rule_matches($f))) ],
+      unignored: [ .[] | select(. as $f | any($rules[]; rule_matches($f)) | not) ]
+    }
 ' "$tmpfile")
 
-ignored_found=$(jq -r --argjson ign "$ignored_json" '
-  map(select(. as $id | $ign | index($id) != null)) | join(", ")
-' <<< "$reachable_json")
-
-if [ -n "$ignored_found" ]; then
-  echo "Ignored reachable findings via ${IGNORE_FILE}: ${ignored_found}"
+ignored_summary=$(jq -r '.ignored | map("\(.osv) (\(.module)@\(.version))") | join(", ")' <<< "$eval_json")
+if [ -n "$ignored_summary" ]; then
+  echo "Ignored reachable findings via ${IGNORE_FILE}: ${ignored_summary}"
 fi
 
-unignored=$(jq -r --argjson ign "$ignored_json" '
-  map(select(. as $id | $ign | index($id) == null)) | .[]
-' <<< "$reachable_json")
-
-if [ -n "$unignored" ]; then
+unignored_lines=$(jq -r '.unignored[] | "\(.osv) (\(.module)@\(.version))"' <<< "$eval_json")
+if [ -n "$unignored_lines" ]; then
   echo "Unignored reachable vulnerabilities found:" >&2
-  while IFS= read -r id; do
-    echo "  ${id}" >&2
-  done <<< "$unignored"
+  while IFS= read -r item; do
+    echo "  ${item}" >&2
+  done <<< "$unignored_lines"
   exit 1
 fi
