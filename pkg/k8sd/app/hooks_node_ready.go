@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -72,5 +73,17 @@ func (a *App) applyCustomCRDs(ctx context.Context) error {
 		return fmt.Errorf("failed to apply custom CRDs: %w", err)
 	}
 
+	return nil
+}
+
+// clearPostRefreshLock removes any post-refresh lock file if present.
+func (a *App) clearPostRefreshLock() error {
+	path := a.snap.PostRefreshLockPath()
+	if path == "" {
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to remove post-refresh lock file: %w", err)
+	}
 	return nil
 }
