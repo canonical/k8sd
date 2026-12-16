@@ -8,12 +8,12 @@ import (
 
 func init() {
 	images.Register(
-		// Rawfile LocalPV CSI driver images
-		fmt.Sprintf("%s:%s", imageRepo, ImageTag),
-		// CSI images
-		csiNodeDriverImage,
-		csiProvisionerImage,
-		csiResizerImage,
-		csiSnapshotterImage,
+		// Rawfile LocalPV CSI driver image.
+		fmt.Sprintf("%s/%s:%s", imageRegistry, imageRepo, ImageTag),
+		// CSI sidecar images.
+		fmt.Sprintf("%s/%s:%s", imageRegistry, csiNodeDriverRegistrarRepo, csiNodeDriverRegistrarTag),
+		fmt.Sprintf("%s/%s:%s", imageRegistry, csiProvisionerRepo, csiProvisionerTag),
+		fmt.Sprintf("%s/%s:%s", imageRegistry, csiResizerRepo, csiResizerTag),
+		fmt.Sprintf("%s/%s:%s", imageRegistry, csiSnapshotterRepo, csiSnapshotterTag),
 	)
 }
