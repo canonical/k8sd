@@ -363,6 +363,31 @@ func TestMergeClusterConfig_Scenarios(t *testing.T) {
 			},
 		},
 		{
+			// Bootstrap merges into an empty config; the .10 default must stay unpinned.
+			name: "DNS/ServiceIPPinned/KeepBootstrapDefaultUnpinned",
+			old:  types.ClusterConfig{},
+			new: types.ClusterConfig{
+				DNS:     types.DNS{ServiceIPPinned: utils.Pointer(false)},
+				Kubelet: types.Kubelet{ClusterDNS: utils.Pointer("10.152.183.10")},
+			},
+			expectMerged: types.ClusterConfig{
+				DNS:     types.DNS{ServiceIPPinned: utils.Pointer(false)},
+				Kubelet: types.Kubelet{ClusterDNS: utils.Pointer("10.152.183.10")},
+			},
+		},
+		{
+			name: "DNS/ServiceIPPinned/KeepBootstrapExplicitPinned",
+			old:  types.ClusterConfig{},
+			new: types.ClusterConfig{
+				DNS:     types.DNS{ServiceIPPinned: utils.Pointer(true)},
+				Kubelet: types.Kubelet{ClusterDNS: utils.Pointer("10.152.183.20")},
+			},
+			expectMerged: types.ClusterConfig{
+				DNS:     types.DNS{ServiceIPPinned: utils.Pointer(true)},
+				Kubelet: types.Kubelet{ClusterDNS: utils.Pointer("10.152.183.20")},
+			},
+		},
+		{
 			name: "DNS/ServiceIPPinned/KeepLegacyUnset",
 			old: types.ClusterConfig{
 				Kubelet: types.Kubelet{ClusterDNS: utils.Pointer("10.152.183.10")},

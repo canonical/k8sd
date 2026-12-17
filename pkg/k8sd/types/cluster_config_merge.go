@@ -152,7 +152,8 @@ func MergeClusterConfig(existing ClusterConfig, new ClusterConfig) (ClusterConfi
 
 	// Pin the DNS IP when explicitly set or changed, unpin when cleared, and leave unchanged
 	// when re-sending the stored IP so auto-assigned IPs remain unpinned.
-	if ip := new.Kubelet.ClusterDNS; ip != nil {
+	// A pin state given with the update (e.g. at bootstrap) is kept as is.
+	if ip := new.Kubelet.ClusterDNS; ip != nil && new.DNS.ServiceIPPinned == nil {
 		switch {
 		case *ip == "":
 			config.DNS.ServiceIPPinned = utils.Pointer(false)
