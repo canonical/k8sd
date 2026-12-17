@@ -226,17 +226,21 @@ const (
 // GetMountPropagationType returns the propagation type (shared or private)
 // GetMountPropagationType returns ErrUnkownMount if the mount path does not exist.
 func GetMountPropagationType(path string) (MountPropagationType, error) {
-	mounts, err := mountinfo.GetMounts(mountinfo.SingleEntryFilter(path))
+	mount, err := mountinfo.MountOf(path)
 	if err != nil {
-		return MountPropagationUnknown, fmt.Errorf("failed to get mounts: %w", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return MountPropagationUnknown, ErrUnknownMount
+		}
+		return MountPropagationUnknown, fmt.Errorf("failed to get mount: %w", err)
 	}
 
-	if len(mounts) == 0 {
+	// MountOf returns the mount the path belongs to; make sure the path
+	// is the mount point itself.
+	if mount.Mountpoint != filepath.Clean(path) {
 		return MountPropagationUnknown, ErrUnknownMount
 	}
 
-	mount := mounts[0]
-	if strings.Contains(mount.Optional, string(MountPropagationShared)) {
+	if _, shared := mount.PeerGroup(); shared {
 		return MountPropagationShared, nil
 	}
 	return MountPropagationPrivate, nil
