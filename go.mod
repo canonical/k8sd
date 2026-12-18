@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	dario.cat/mergo v1.0.2
+	github.com/canonical/go-dqlite/v3 v3.0.4
 	github.com/canonical/k8s-snap-api/v2 v2.2.1
 	github.com/canonical/lxd v0.0.0-20261214214314-84b1448c7684
 	github.com/canonical/microcluster/v3 v3.1.3
@@ -44,7 +45,6 @@ require (
 	github.com/asaskevich/govalidator v0.0.0-20230301143203-a9d515a09cc2 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/blang/semver/v4 v4.0.0 // indirect
-	github.com/canonical/go-dqlite/v3 v3.0.4 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/chai2010/gettext-go v1.0.3 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
