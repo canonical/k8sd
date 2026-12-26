@@ -3,7 +3,7 @@ module github.com/canonical/k8sd
 go 1.27.4
 
 require (
-	dario.cat/mergo v1.0.2
+	dario.cat/mergo v1.1.0
 	github.com/canonical/k8s-snap-api/v2 v2.2.1
 	github.com/canonical/lxd v0.0.0-20261217100049-29baa229ed9b
 	github.com/canonical/microcluster/v3 v3.1.3
